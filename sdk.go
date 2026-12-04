@@ -96,6 +96,7 @@ type (
 		offset            uint64
 		length            uint64
 		onProgress        func(ShardProgress)
+		onFailure         func(ShardFailure)
 	}
 
 	// A ShardProgress reports the result of a successfully completed
@@ -106,6 +107,25 @@ type (
 		ShardIndex int
 		ShardSize  uint64
 		Elapsed    time.Duration
+	}
+
+	// ShardFailureKind classifies why one shard read failed.
+	//
+	// TESSERA FORK: mirrors tessera-sdk's (Rust) ShardFailureKind exactly, so a
+	// funding-refusal probe gets the same classification regardless of which
+	// client (this Go SDK or the Rust SDK) ran the download. Only OutOfFunds
+	// means the renter account on that host could not pay for the read; a
+	// funding decision must ignore the other kinds (they are connectivity, a
+	// different host rejection, or an error this classifier does not
+	// recognize).
+	ShardFailureKind int
+
+	// A ShardFailure reports one failed shard read, classified by cause.
+	ShardFailure struct {
+		HostKey   types.PublicKey
+		SlabIndex int
+		Kind      ShardFailureKind
+		Err       error
 	}
 
 	// An UploadOption configures the upload behavior
@@ -137,6 +157,65 @@ type (
 	}
 )
 
+// ShardFailureKind values. Mirrors tessera-sdk's Rust classification 1:1.
+const (
+	// ShardFailureUnknown is a failure that did not match a known read error.
+	ShardFailureUnknown ShardFailureKind = iota
+	// ShardFailureOutOfFunds is the host rejecting a read because the renter
+	// account could not pay (RHP4 ErrorCodePayment, "not enough funds").
+	ShardFailureOutOfFunds
+	// ShardFailureTransport is a read that never got a host application
+	// response: no endpoint, a connection failure, or a timeout (RHP4
+	// ErrorCodeTransport, or no RPCError at all).
+	ShardFailureTransport
+	// ShardFailureHostRefusedOther is the host answering with an RPC error
+	// that is not account exhaustion (sector problems, the host's own
+	// wallet, etc).
+	ShardFailureHostRefusedOther
+)
+
+// String renders a ShardFailureKind using the same lowercase_snake_case
+// tokens tessera-sdk (Rust) uses in its probe JSON, so a probe's report is
+// directly comparable regardless of which client produced it.
+func (k ShardFailureKind) String() string {
+	switch k {
+	case ShardFailureOutOfFunds:
+		return "out_of_funds"
+	case ShardFailureTransport:
+		return "transport"
+	case ShardFailureHostRefusedOther:
+		return "host_refused_other"
+	default:
+		return "unknown"
+	}
+}
+
+// classifyReadErr classifies a failed ReadSector call the same way
+// tessera-sdk's (Rust) classify_rpc_error does: an RPCError with
+// ErrorCodePayment is OutOfFunds, ErrorCodeTransport (or no RPCError at all,
+// e.g. a dial/timeout error) is Transport, any other RPCError is
+// HostRefusedOther.
+func classifyReadErr(err error) ShardFailureKind {
+	if err == nil {
+		return ShardFailureUnknown
+	}
+	var rpcErr *proto4.RPCError
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case proto4.ErrorCodePayment:
+			return ShardFailureOutOfFunds
+		case proto4.ErrorCodeTransport:
+			return ShardFailureTransport
+		default:
+			return ShardFailureHostRefusedOther
+		}
+	}
+	// No RPCError at all (dial failure, context deadline, stream reset,
+	// etc) is a transport-layer failure, same as the Rust classifier's
+	// RPCError::UnknownHost/RPCError::Elapsed arms.
+	return ShardFailureTransport
+}
+
 var (
 	// ErrNotEnoughShards is returned when not enough shards were
 	// uploaded or downloaded to satisfy the minimum required shards.
@@ -152,7 +231,7 @@ type sectorDownload struct {
 	sector slabs.PinnedSector
 }
 
-func (s *SDK) downloadSlab(ctx context.Context, hc hostClient, slab slabs.SlabSlice, slabIndex, seq int, popped *changeCounter, limiter *inflightLimiter, timeout time.Duration, onProgress func(ShardProgress)) ([][]byte, error) {
+func (s *SDK) downloadSlab(ctx context.Context, hc hostClient, slab slabs.SlabSlice, slabIndex, seq int, popped *changeCounter, limiter *inflightLimiter, timeout time.Duration, onProgress func(ShardProgress), onFailure func(ShardFailure)) ([][]byte, error) {
 	if slab.MinShards == 0 {
 		return nil, errors.New("invalid slab: min shards cannot be 0")
 	} else if int(slab.MinShards) > len(slab.Sectors) {
@@ -302,6 +381,19 @@ func (s *SDK) downloadSlab(ctx context.Context, hc hostClient, slab slabs.SlabSl
 			}
 			// check if enough potential successes remain
 			rem := int(slab.MinShards) - successful
+			if res.err != nil && onFailure != nil {
+				// report every failure, including the one that may push
+				// us below rem (and therefore return before the retry
+				// branch below ever runs) — a funding probe must see the
+				// read that actually broke the slab, not just the ones
+				// that happened to have a spare host left over.
+				onFailure(ShardFailure{
+					HostKey:   res.hostKey,
+					SlabIndex: slabIndex,
+					Kind:      classifyReadErr(res.err),
+					Err:       res.err,
+				})
+			}
 			if outstanding+len(slabHosts) < rem {
 				return nil, ErrNotEnoughShards
 			}
@@ -830,8 +922,8 @@ type recoveredChunk struct {
 	writeLen int
 }
 
-func (s *SDK) recoverChunk(ctx context.Context, hc hostClient, chunk slabs.SlabSlice, slabIndex, seq int, popped *changeCounter, limiter *inflightLimiter, hostTimeout time.Duration, onProgress func(ShardProgress)) (recoveredChunk, error) {
-	shards, err := s.downloadSlab(ctx, hc, chunk, slabIndex, seq, popped, limiter, hostTimeout, onProgress)
+func (s *SDK) recoverChunk(ctx context.Context, hc hostClient, chunk slabs.SlabSlice, slabIndex, seq int, popped *changeCounter, limiter *inflightLimiter, hostTimeout time.Duration, onProgress func(ShardProgress), onFailure func(ShardFailure)) (recoveredChunk, error) {
+	shards, err := s.downloadSlab(ctx, hc, chunk, slabIndex, seq, popped, limiter, hostTimeout, onProgress, onFailure)
 	if err != nil {
 		return recoveredChunk{}, fmt.Errorf("failed to download slab: %w", err)
 	}
@@ -914,6 +1006,7 @@ type chunkDownloader struct {
 	hc          hostClient // host client for this download
 	hostTimeout time.Duration
 	onProgress  func(ShardProgress)
+	onFailure   func(ShardFailure)
 	bufs        *chunkBufPool
 	chunks      *chunkIter
 
@@ -970,6 +1063,7 @@ func newChunkDownloader(ctx context.Context, cancel context.CancelCauseFunc, s *
 		hc:          hc,
 		hostTimeout: do.hostTimeout,
 		onProgress:  do.onProgress,
+		onFailure:   do.onFailure,
 		bufs:        newChunkBufPool(),
 		chunks:      newChunkIter(ss, do.offset, do.length),
 		popped:      newChangeCounter(0),
@@ -1044,7 +1138,7 @@ func (c *chunkDownloader) recoverAndDecrypt(seq int, chunk chunkSlab) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	rc, err := c.s.recoverChunk(c.ctx, c.hc, chunk.slab, chunk.slabIdx, seq, c.popped, c.limiter, c.hostTimeout, c.onProgress)
+	rc, err := c.s.recoverChunk(c.ctx, c.hc, chunk.slab, chunk.slabIdx, seq, c.popped, c.limiter, c.hostTimeout, c.onProgress, c.onFailure)
 	if err != nil {
 		return nil, err
 	}
@@ -1334,6 +1428,17 @@ func WithDownloadMaxBufferedChunks(maxBufferedChunks int) DownloadOption {
 func WithDownloadProgress(fn func(ShardProgress)) DownloadOption {
 	return func(do *downloadOption) {
 		do.onProgress = fn
+	}
+}
+
+// WithDownloadShardFailures sets a callback invoked for every failed shard
+// read, classified by [ShardFailureKind]. Unlike WithDownloadProgress this
+// fires for every failure, including the one that finally exhausts a slab's
+// candidate hosts. Callers should keep the callback short or hand off work
+// to a goroutine. The callback may be called concurrently.
+func WithDownloadShardFailures(fn func(ShardFailure)) DownloadOption {
+	return func(do *downloadOption) {
+		do.onFailure = fn
 	}
 }
 

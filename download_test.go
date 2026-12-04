@@ -95,7 +95,7 @@ func TestDownloadTimeoutDemotesHost(t *testing.T) {
 	hosts.SetSlowHostKeys([]types.PublicKey{slow}, time.Minute)
 
 	limiter := newInflightLimiter(initialDownloadInflight, minDownloadInflight, 80, int(chunk.MinShards), zaptest.NewLogger(t))
-	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, 0, newChangeCounter(0), limiter, 250*time.Millisecond, nil); err == nil {
+	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, 0, newChangeCounter(0), limiter, 250*time.Millisecond, nil, nil); err == nil {
 		t.Fatal("expected the download to fail")
 	}
 
@@ -516,7 +516,7 @@ func TestDownloadRacing(t *testing.T) {
 
 	// assert the chunk waited for the slow host instead of racing
 	limiter := newInflightLimiter(initialDownloadInflight, minDownloadInflight, 80, int(chunk.MinShards), zaptest.NewLogger(t))
-	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, raceWindow, popped, limiter, time.Minute, nil); err != nil {
+	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, raceWindow, popped, limiter, time.Minute, nil, nil); err != nil {
 		t.Fatal(err)
 	} else if elapsed := time.Since(start); elapsed < 1200*time.Millisecond {
 		t.Fatal("gated chunk should have waited, not raced", elapsed)
@@ -533,7 +533,7 @@ func TestDownloadRacing(t *testing.T) {
 
 	// assert racing started when the window opened, not after the slow delay
 	limiter = newInflightLimiter(initialDownloadInflight, minDownloadInflight, 80, int(chunk.MinShards), zaptest.NewLogger(t))
-	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, raceWindow, popped, limiter, time.Minute, nil); err != nil {
+	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, raceWindow, popped, limiter, time.Minute, nil, nil); err != nil {
 		t.Fatal(err)
 	} else if elapsed := time.Since(start); elapsed < 190*time.Millisecond {
 		t.Fatal("raced before the window opened", elapsed)
@@ -571,7 +571,7 @@ func TestDownloadRacing(t *testing.T) {
 
 	// assert the mid stream chunk waited for the slow hosts instead of racing
 	limiter = newInflightLimiter(initialDownloadInflight, minDownloadInflight, 80, int(chunk.MinShards), zaptest.NewLogger(t))
-	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, 1, popped, limiter, time.Minute, nil); err != nil {
+	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, 1, popped, limiter, time.Minute, nil, nil); err != nil {
 		t.Fatal(err)
 	} else if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
 		t.Fatal("small chunk raced on its own estimate", elapsed)
@@ -581,7 +581,7 @@ func TestDownloadRacing(t *testing.T) {
 	popped = newChangeCounter(0)
 	start = time.Now()
 	limiter = newInflightLimiter(initialDownloadInflight, minDownloadInflight, 80, int(chunk.MinShards), zaptest.NewLogger(t))
-	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, 0, popped, limiter, time.Minute, nil); err != nil {
+	if _, err := sdk.downloadSlab(t.Context(), sdk.hosts, chunk, 0, 0, popped, limiter, time.Minute, nil, nil); err != nil {
 		t.Fatal(err)
 	} else if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
 		t.Fatal("first chunk did not race on its own estimate", elapsed)

@@ -323,6 +323,12 @@ func (r *hostRoster) mergeLocked(list []hosts.HostInfo) []types.PublicKey {
 	return extra
 }
 
+func (r *hostRoster) nextWait() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.nextWaitLocked()
+}
+
 func (r *hostRoster) nextWaitLocked() time.Duration {
 	now := r.now()
 	var soon time.Time
@@ -344,25 +350,25 @@ func (r *hostRoster) nextWaitLocked() time.Duration {
 	return d
 }
 
-func backoffDuration(base, cap time.Duration, fails int) time.Duration {
+func backoffDuration(base, ceiling time.Duration, fails int) time.Duration {
 	if base <= 0 {
 		base = time.Millisecond
 	}
-	if cap < base {
-		cap = base
+	if ceiling < base {
+		ceiling = base
 	}
 	if fails < 1 {
 		fails = 1
 	}
 	d := base
 	for i := 1; i < fails; i++ {
-		if d >= cap/2 {
-			return cap
+		if d >= ceiling/2 {
+			return ceiling
 		}
 		d *= 2
 	}
-	if d > cap {
-		return cap
+	if d > ceiling {
+		return ceiling
 	}
 	return d
 }

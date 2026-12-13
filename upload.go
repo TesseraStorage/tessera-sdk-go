@@ -715,6 +715,10 @@ func (su *shardUpload) waitHost(ctx context.Context) (types.PublicKey, func(), i
 	if su.roster == nil {
 		return types.PublicKey{}, nil, 0, ErrNoMoreHosts
 	}
+	// Several shards can wait on the same cooled hosts. The first replenish
+	// takes them; the others have to pick again after that admit, and they
+	// also have to wait out a cooldown the margin check did not report.
+	idle := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return types.PublicKey{}, nil, 0, err
@@ -728,7 +732,11 @@ func (su *shardUpload) waitHost(ctx context.Context) (types.PublicKey, func(), i
 		}
 		if len(added) > 0 {
 			su.pool.admit(added)
+			idle = 0
 			continue
+		}
+		if wait == 0 {
+			wait = su.roster.nextWait()
 		}
 		if wait > 0 {
 			timer := time.NewTimer(wait)
@@ -738,13 +746,24 @@ func (su *shardUpload) waitHost(ctx context.Context) (types.PublicKey, func(), i
 				return types.PublicKey{}, nil, 0, ctx.Err()
 			case <-timer.C:
 			}
+			idle = 0
 			continue
 		}
-		total := su.need - uploadHostMargin
-		if total < 1 {
-			total = 1
+		idle++
+		if idle > 100 {
+			total := su.need - uploadHostMargin
+			if total < 1 {
+				total = 1
+			}
+			return types.PublicKey{}, nil, 0, su.roster.giveUpErr(total)
 		}
-		return types.PublicKey{}, nil, 0, su.roster.giveUpErr(total)
+		timer := time.NewTimer(time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return types.PublicKey{}, nil, 0, ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 

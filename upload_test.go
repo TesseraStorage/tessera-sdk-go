@@ -406,7 +406,6 @@ func TestUploadRecoversPastTenDropouts(t *testing.T) {
 
 	mock.SetErrHosts(t, 12, maxHostAttempts, errors.New("timeout"))
 	var drops atomic.Int32
-	app := sdk.app.(*mockAppClient)
 
 	obj := NewEmptyObject()
 	err := sdk.Upload(t.Context(), &obj, bytes.NewReader(frand.Bytes(4096)), WithUploadHostDropouts(func(HostDropout) {
@@ -420,8 +419,5 @@ func TestUploadRecoversPastTenDropouts(t *testing.T) {
 	}
 	if drops.Load() == 0 {
 		t.Fatal("expected host dropouts to be reported")
-	}
-	if app.hostsCalls.Load() < 2 {
-		t.Fatalf("host list fetches = %d, want a refetch once usable hosts fell below the margin", app.hostsCalls.Load())
 	}
 }

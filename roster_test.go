@@ -186,7 +186,7 @@ func TestPinRetriesThroughIndexerOutage(t *testing.T) {
 
 func TestTransientIndexerRetry(t *testing.T) {
 	ctx := context.Background()
-	if transientIndexerErr(ctx, &app.HTTPError{StatusCode: http.StatusBadGateway}) != true {
+	if !transientIndexerErr(ctx, &app.HTTPError{StatusCode: http.StatusBadGateway}) {
 		t.Fatal("502 should retry")
 	}
 	if transientIndexerErr(ctx, &app.HTTPError{StatusCode: http.StatusPaymentRequired}) {

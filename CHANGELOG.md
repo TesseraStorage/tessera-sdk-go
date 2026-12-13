@@ -1,5 +1,13 @@
 ## Tessera
 
+## 0.4.1 (2026-12-13)
+
+### Fixes
+
+- An upload no longer dies with `no more hosts available` after a handful of host failures. A host that times out or returns a transient error is cooled and returns after an exponential backoff, and the upload refetches and merges the indexer host list when usable hosts fall below the slab's shard count plus a margin. The number of hosts requested is unchanged. A funds or account-balance rejection is not retried.
+- `PinObject` retries slab pins and the final object save through an indexer restart of about three minutes. Payment and validation errors are not retried.
+- `WithUploadHostDropouts` reports each host removed from the usable set, with the same failure kinds used for downloads.
+
 ## 0.4.0 (2026-11-18)
 
 ### Features

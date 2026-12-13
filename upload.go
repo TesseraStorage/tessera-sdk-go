@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	// maxHostAttempts is the maximum number of upload attempts per host
-	// before it is permanently removed from the pool. The attempt counter is
+	// maxHostAttempts is how many writes a host may take in a row. The next
+	// failure cools it. The host returns to the upload after an exponential
+	// backoff instead of leaving the pool for good. The attempt counter is
 	// tracked by the per-slab uploadPool across all shard goroutines.
 	maxHostAttempts = 3
 
@@ -73,6 +74,11 @@ type (
 		// this is zero, so a racer never grabs a slot that another shard still
 		// needs for its first try.
 		waiting *changeCounter
+
+		// roster is shared by every slab of this upload. need is the shard
+		// count plus the spare margin that triggers a host-list refetch.
+		roster *hostRoster
+		need   int
 	}
 
 	uploadOption struct {
@@ -85,6 +91,7 @@ type (
 		// onWriteAttempt, when set, is called as each WriteSector RPC
 		// starts. Only the agent hooks set it.
 		onWriteAttempt func()
+		onHostDropout  func(HostDropout)
 	}
 )
 
@@ -97,6 +104,7 @@ type uploadPool struct {
 	mu             sync.Mutex
 	available      []types.PublicKey
 	attempts       map[types.PublicKey]int
+	held           map[types.PublicKey]int
 	pendingInitial int
 }
 
@@ -134,14 +142,60 @@ func (p *uploadPool) pick() (types.PublicKey, func(), int, bool) {
 	}
 	p.available = remaining
 	p.attempts[host]++
+	p.hold(host)
 	return host, release, p.attempts[host], true
+}
+
+func (p *uploadPool) hold(host types.PublicKey) {
+	if p.held == nil {
+		p.held = make(map[types.PublicKey]int)
+	}
+	p.held[host]++
+}
+
+func (p *uploadPool) releaseHold(host types.PublicKey) {
+	if p.held[host] == 0 {
+		return
+	}
+	p.held[host]--
+	if p.held[host] == 0 {
+		delete(p.held, host)
+	}
 }
 
 // retry returns host to the pool so a later pick can choose it again.
 func (p *uploadPool) retry(host types.PublicKey) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.releaseHold(host)
 	p.available = append(p.available, host)
+}
+
+// abandon finishes a failed attempt without returning the host. A later
+// admit can bring it back once its cooldown has elapsed.
+func (p *uploadPool) abandon(host types.PublicKey) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.releaseHold(host)
+}
+
+// admit adds hosts that this slab is not already using. Attempts are cleared
+// so a host returning from cooldown gets a fresh run of maxHostAttempts.
+func (p *uploadPool) admit(keys []types.PublicKey) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	have := make(map[types.PublicKey]struct{}, len(p.available))
+	for _, h := range p.available {
+		have[h] = struct{}{}
+	}
+	for _, h := range keys {
+		if _, ok := have[h]; ok || p.held[h] > 0 {
+			continue
+		}
+		have[h] = struct{}{}
+		delete(p.attempts, h)
+		p.available = append(p.available, h)
+	}
 }
 
 // swap returns oldHost to the pool and picks a replacement under a single
@@ -152,6 +206,7 @@ func (p *uploadPool) retry(host types.PublicKey) {
 func (p *uploadPool) swap(oldHost types.PublicKey, returnOld bool) (types.PublicKey, func(), int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.releaseHold(oldHost)
 	if returnOld {
 		p.available = append(p.available, oldHost)
 	}
@@ -252,6 +307,12 @@ func (s *SDK) uploadSlabs(ctx context.Context, respCh chan slabUpload, r io.Read
 	// slab so a racer never steals a slot another shard still needs.
 	waiting := newChangeCounter(0)
 
+	// one roster for the whole upload: cooldowns and refetches survive from
+	// slab to slab, and a host that failed this slab is not picked again
+	// until its backoff elapses.
+	roster := s.newUploadRoster(uo.onHostDropout)
+	need := totalShards + uploadHostMargin
+
 	// send guards against blocking on a full channel when the consumer
 	// has stopped reading due to an error or context cancellation
 	send := func(su slabUpload) {
@@ -270,20 +331,10 @@ func (s *SDK) uploadSlabs(ctx context.Context, respCh chan slabUpload, r io.Read
 			return
 		}
 
-		// fetch hosts and drain into a candidate pool for PickWrite
-		queue, err := s.hosts.UploadQueue()
+		candidates, err := s.candidatesForSlab(ctx, roster, totalShards, need)
 		if err != nil {
 			slabCommitment.releaseAll()
-			send(slabUpload{err: fmt.Errorf("failed to get upload queue for slab %d: %w", i, err)})
-			return
-		}
-		candidates := make([]types.PublicKey, 0, queue.Available())
-		for host := range queue.Iter() {
-			candidates = append(candidates, host)
-		}
-		if len(candidates) < totalShards {
-			slabCommitment.releaseAll()
-			send(slabUpload{err: fmt.Errorf("not enough hosts available to upload slab %d: %d < %d", i, len(candidates), totalShards)})
+			send(slabUpload{err: fmt.Errorf("not enough hosts available to upload slab %d: %w", i, err)})
 			return
 		}
 
@@ -313,6 +364,8 @@ func (s *SDK) uploadSlabs(ctx context.Context, respCh chan slabUpload, r io.Read
 			commitment:     slabCommitment,
 			shardsCh:       make(chan shard, totalShards),
 			waiting:        waiting,
+			roster:         roster,
+			need:           need,
 		}
 
 		// count this slab's shards as waiting before the encode goroutine starts
@@ -387,9 +440,13 @@ func (su *shardUpload) uploadShard(ctx context.Context, shardIndex int, sector [
 
 	initialHost, initialRelease, initialAttempts, ok := su.pool.pickInitial()
 	if !ok {
-		releasePermit()
-		su.shardsCh <- shard{index: shardIndex, err: ErrNoMoreHosts}
-		return
+		var herr error
+		initialHost, initialRelease, initialAttempts, herr = su.waitHost(ctx)
+		if herr != nil {
+			releasePermit()
+			su.shardsCh <- shard{index: shardIndex, err: herr}
+			return
+		}
 	}
 
 	// shardCtx is cancelled when a write succeeds, aborting any racers
@@ -515,11 +572,18 @@ func (su *shardUpload) uploadShard(ctx context.Context, shardIndex int, sector [
 
 			active--
 
+			putBack := res.canRetry && !fatalHostErr(res.err)
+			if !putBack {
+				su.dropHost(res.host, res.err)
+			}
 			if active > 0 {
 				// another write is still in flight; requeue the failed host so
-				// it or another shard can retry it later
-				if res.canRetry {
+				// it or another shard can retry it later. a cooled or unpaid
+				// host stays out until the roster admits it again.
+				if putBack {
 					su.pool.retry(res.host)
+				} else {
+					su.pool.abandon(res.host)
 				}
 			} else {
 				// all active writes failed. acquire a permit before touching
@@ -533,11 +597,15 @@ func (su *shardUpload) uploadShard(ctx context.Context, shardIndex int, sector [
 				// atomically requeue the failed host and pick a replacement so
 				// the reclaimed host cannot be stolen by another shard's racer
 				// in the window between the two
-				host, release, attempts, ok := su.pool.swap(res.host, res.canRetry)
+				host, release, attempts, ok := su.pool.swap(res.host, putBack)
 				if !ok {
-					releasePermit()
-					su.shardsCh <- shard{index: shardIndex, err: ErrNoMoreHosts}
-					return
+					var herr error
+					host, release, attempts, herr = su.waitHost(ctx)
+					if herr != nil {
+						releasePermit()
+						su.shardsCh <- shard{index: shardIndex, err: herr}
+						return
+					}
 				}
 				launchWrite(host, func() { release(); releasePermit() }, attempts < maxHostAttempts)
 			}
@@ -561,6 +629,122 @@ func (su *shardUpload) uploadShard(ctx context.Context, shardIndex int, sector [
 		case <-idleCh:
 			// the gate changed, loop around and check again
 		}
+	}
+}
+
+func (s *SDK) candidatesForSlab(ctx context.Context, roster *hostRoster, total, need int) ([]types.PublicKey, error) {
+	stalls := 0
+	last := -1
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		queue, err := s.hosts.UploadQueue()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get upload queue: %w", err)
+		}
+		candidates := make([]types.PublicKey, 0, queue.Available())
+		for host := range queue.Iter() {
+			candidates = append(candidates, host)
+		}
+		if roster != nil {
+			candidates = roster.allow(candidates)
+		}
+		if len(candidates) == last {
+			stalls++
+		} else {
+			stalls = 0
+			last = len(candidates)
+		}
+		if stalls > 3 {
+			if len(candidates) >= total {
+				return candidates, nil
+			}
+			if roster == nil {
+				return nil, fmt.Errorf("%d < %d", len(candidates), total)
+			}
+			return nil, roster.giveUpErr(total)
+		}
+		if len(candidates) >= total {
+			if len(candidates) >= need || roster == nil {
+				return candidates, nil
+			}
+			added, _, ferr := roster.replenish(ctx, need)
+			if ferr != nil {
+				return nil, ferr
+			}
+			if len(added) == 0 {
+				return candidates, nil
+			}
+			continue
+		}
+		if roster == nil {
+			return nil, fmt.Errorf("%d < %d", len(candidates), total)
+		}
+		added, wait, ferr := roster.replenish(ctx, need)
+		if ferr != nil {
+			return nil, ferr
+		}
+		if len(added) > 0 {
+			continue
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		return nil, roster.giveUpErr(total)
+	}
+}
+
+func (su *shardUpload) dropHost(host types.PublicKey, err error) {
+	if su.roster == nil || err == nil {
+		return
+	}
+	su.roster.penalize(host, su.slabIndex, err)
+}
+
+// waitHost blocks until the pool can hand out a host, refilling from the
+// roster when the slab has exhausted its current candidates.
+func (su *shardUpload) waitHost(ctx context.Context) (types.PublicKey, func(), int, error) {
+	if su.roster == nil {
+		return types.PublicKey{}, nil, 0, ErrNoMoreHosts
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return types.PublicKey{}, nil, 0, err
+		}
+		if host, release, attempts, ok := su.pool.pickRacer(); ok {
+			return host, release, attempts, nil
+		}
+		added, wait, err := su.roster.replenish(ctx, su.need)
+		if err != nil {
+			return types.PublicKey{}, nil, 0, err
+		}
+		if len(added) > 0 {
+			su.pool.admit(added)
+			continue
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return types.PublicKey{}, nil, 0, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		total := su.need - uploadHostMargin
+		if total < 1 {
+			total = 1
+		}
+		return types.PublicKey{}, nil, 0, su.roster.giveUpErr(total)
 	}
 }
 

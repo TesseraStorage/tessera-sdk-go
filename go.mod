@@ -1,4 +1,4 @@
-module github.com/TesseraStorage/tessera-sdk-go // v0.4.0
+module github.com/TesseraStorage/tessera-sdk-go // v0.4.1
 
 go 1.26.0
 

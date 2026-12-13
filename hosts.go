@@ -84,3 +84,21 @@ func (s *hostCache) updateHosts(update []hosts.HostInfo) []hosts.HostInfo {
 
 	return warmup
 }
+
+// mergeHosts adds update to the cache and refreshes entries already present.
+// Hosts missing from update stay. The returned slice is hosts that newly
+// became good for upload, which the caller may warm.
+func (s *hostCache) mergeHosts(update []hosts.HostInfo) []hosts.HostInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var added []hosts.HostInfo
+	for _, hi := range update {
+		prev, exists := s.hosts[hi.PublicKey]
+		if hi.GoodForUpload && (!exists || !prev.GoodForUpload) {
+			added = append(added, hi)
+		}
+		s.hosts[hi.PublicKey] = hi
+	}
+	return added
+}

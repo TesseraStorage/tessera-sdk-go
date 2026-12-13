@@ -233,8 +233,9 @@ func (o *packedObject) slabRange(slabSize int64) (start, end int64) {
 // used to add objects and then finalized to get the resulting objects. A packed
 // upload is not thread-safe.
 //
-// UploadPacked fetches the write host list once, at the start of the call,
-// the same way [SDK.Upload] does.
+// UploadPacked fetches the write host list at the start of the call and
+// again when usable hosts fall below the slab's shard count plus
+// uploadHostMargin, the same way [SDK.Upload] does.
 func (s *SDK) UploadPacked(opts ...UploadOption) (*PackedUpload, error) {
 	// create upload options
 	uo, enc, err := newUploadOption(opts...)

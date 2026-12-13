@@ -224,6 +224,12 @@ var (
 	// ErrNoMoreHosts is returned when there are no more hosts
 	// available to attempt to upload a shard
 	ErrNoMoreHosts = errors.New("no more hosts available")
+
+	// ErrHostFunds is returned when an upload cannot place a slab because
+	// hosts rejected the write for lack of funds or the account balance.
+	// It is not a transient shortage: cooling a host and trying it again
+	// will not pay for the sector.
+	ErrHostFunds = errors.New("not enough funds")
 )
 
 type sectorDownload struct {
@@ -455,9 +461,12 @@ func (s *SDK) DeleteObject(ctx context.Context, key types.Hash256) error {
 // After uploading the object, the caller must call PinObject to pin the
 // slabs and save the object metadata to the indexer.
 //
-// Upload fetches the write host list (GET /hosts) once, at the start of the
-// call. The SDK does not refresh that list on a timer, so it is only as new
-// as the last Upload or UploadPacked.
+// Upload fetches the write host list (GET /hosts) at the start of the call.
+// It fetches that list again, and merges it into the hosts already in hand,
+// when a slab has fewer usable hosts than its shard count plus
+// uploadHostMargin. Refetches stay a hostListMinGap apart, and a 429 pushes
+// the next one out by hostListRateLimitWait. The number of hosts requested
+// from the indexer is unchanged.
 func (s *SDK) Upload(ctx context.Context, obj *Object, r io.Reader, opts ...UploadOption) error {
 	if s.hooks.OnUploadComplete == nil && s.hooks.OnWriteFailed == nil {
 		return s.uploadObject(ctx, obj, r, opts...)
@@ -814,7 +823,12 @@ func (s *SDK) pinObjectSlabs(ctx context.Context, obj Object) (pinned int, _ err
 	for i := 0; i < len(params); i += pinBatchSize {
 		end := min(i+pinBatchSize, len(params))
 
-		slabIDs, err := s.app.PinSlabs(ctx, s.appKey, params[i:end]...)
+		var slabIDs []slabs.SlabID
+		err := retryIndexer(ctx, func() error {
+			var err error
+			slabIDs, err = s.app.PinSlabs(ctx, s.appKey, params[i:end]...)
+			return err
+		})
 		if err != nil {
 			return pinned, fmt.Errorf("failed to pin slabs: %w", err)
 		}
@@ -827,7 +841,41 @@ func (s *SDK) pinObjectSlabs(ctx context.Context, obj Object) (pinned int, _ err
 		pinned = end
 	}
 
-	return pinned, s.app.PinObject(ctx, s.appKey, obj.Seal(s.appKey).SealedObject)
+	err := retryIndexer(ctx, func() error {
+		return s.app.PinObject(ctx, s.appKey, obj.Seal(s.appKey).SealedObject)
+	})
+	return pinned, err
+}
+
+// retryIndexer repeats fn through a short indexer outage. A refused payment,
+// a validation error, or a missing object is returned immediately. The wait
+// is capped at pinRetryWindow so a restart of a couple of minutes can finish
+// and a permanent failure cannot sit there.
+func retryIndexer(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(pinRetryWindow)
+	delay := pinRetryBase
+	for {
+		err := fn()
+		if err == nil || !transientIndexerErr(ctx, err) {
+			return err
+		}
+		if !time.Now().Add(delay).Before(deadline) {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if delay < 30*time.Second {
+			delay *= 2
+		}
+	}
 }
 
 const (
@@ -1390,6 +1438,15 @@ func WithRedundancy(dataShards, parityShards uint8) UploadOption {
 func WithUploadMaxBufferedSlabs(maxBufferedSlabs int) UploadOption {
 	return func(uo *uploadOption) {
 		uo.maxBufferedSlabs = maxBufferedSlabs
+	}
+}
+
+// WithUploadHostDropouts reports each host removed from the usable set for
+// an upload, including the classified reason. The callback may run
+// concurrently and must return quickly.
+func WithUploadHostDropouts(fn func(HostDropout)) UploadOption {
+	return func(uo *uploadOption) {
+		uo.onHostDropout = fn
 	}
 }
 

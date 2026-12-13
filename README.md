@@ -95,7 +95,9 @@ if _, err := io.Copy(out, rc); err != nil {
 
 The `Object` returned by `Upload` contains the encryption key and slab metadata required to download the data later. After uploading, call `PinObject` to persist the object on the indexer. Applications should store the sealed object (via `obj.Seal(appKey)`) so it can be reopened later.
 
-`Upload` and `UploadPacked` fetch the write host list (`GET /hosts`) once at the start of the call. `Download` fetches the hosts storing that object (`GET /objects/:key/hosts`) into a client used only for that download. Downloads do not call `GET /hosts`.
+`Upload` and `UploadPacked` fetch the write host list (`GET /hosts`) at the start of the call. If usable hosts fall below the slab's shard count plus a small margin, they fetch the list again and merge it with the hosts already in hand. Refetches are spaced so they stay inside the indexer's host-list rate limit. A host that fails is cooled and returns after an exponential backoff; a host that rejects the write for lack of funds stays out. The number of hosts requested from the indexer is unchanged. `Download` fetches the hosts storing that object (`GET /objects/:key/hosts`) into a client used only for that download. Downloads do not call `GET /hosts`.
+
+`PinObject` retries the slab pin and the final object save through a brief indexer outage (about three minutes). A payment or validation error is returned immediately.
 
 ## Agent hooks
 

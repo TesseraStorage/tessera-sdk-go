@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -388,5 +389,35 @@ func TestUploadInflight(t *testing.T) {
 
 	for _, r := range releases {
 		r()
+	}
+}
+
+// TestUploadRecoversPastTenDropouts is the production failure mode: 40 hosts
+// and 30 shards leave 10 spares, and a host that fails maxHostAttempts is
+// removed for good. Twelve hosts that fail their first three writes must not
+// kill the slab; a later attempt has to succeed.
+func TestUploadRecoversPastTenDropouts(t *testing.T) {
+	orig := hostBackoffBase
+	hostBackoffBase = 5 * time.Millisecond
+	t.Cleanup(func() { hostBackoffBase = orig })
+
+	sdk, mock := newTestSDK(t, 40, zaptest.NewLogger(t))
+	defer sdk.Close()
+
+	mock.SetErrHosts(t, 12, maxHostAttempts, errors.New("timeout"))
+	var drops atomic.Int32
+
+	obj := NewEmptyObject()
+	err := sdk.Upload(t.Context(), &obj, bytes.NewReader(frand.Bytes(4096)), WithUploadHostDropouts(func(HostDropout) {
+		drops.Add(1)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obj.Slabs()) != 1 || len(obj.Slabs()[0].Sectors) != 30 {
+		t.Fatalf("slab sectors = %d", len(obj.Slabs()[0].Sectors))
+	}
+	if drops.Load() == 0 {
+		t.Fatal("expected host dropouts to be reported")
 	}
 }

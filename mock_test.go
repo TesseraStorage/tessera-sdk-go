@@ -576,6 +576,7 @@ type mockAppClient struct {
 	deleted       map[types.Hash256]time.Time
 	hostsOverride []hosts.HostInfo
 	pinSlabsCalls []int
+	hostsCalls    atomic.Int32
 }
 
 func newMockAppClient(hosts *hostCache) *mockAppClient {
@@ -647,6 +648,7 @@ func (mc *mockAppClient) UnpinSlab(_ context.Context, _ types.PrivateKey, id sla
 
 // Hosts implements the [appClient] interface.
 func (mc *mockAppClient) Hosts(context.Context, types.PrivateKey, ...api.URLQueryParameterOption) ([]hosts.HostInfo, error) {
+	mc.hostsCalls.Add(1)
 	mc.mu.Lock()
 	override := mc.hostsOverride
 	mc.mu.Unlock()

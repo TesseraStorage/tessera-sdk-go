@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,18 +86,20 @@ func TestAgentHooksUploadDownloadComplete(t *testing.T) {
 	}))
 	defer sdk.Close()
 
-	// the caller's own progress callback still sees every shard
-	var progress int
+	// the caller's own progress callback still sees every shard. The SDK calls
+	// it from concurrent shard-upload goroutines, so the counter must be atomic
+	// -- a plain int is a data race under -race.
+	var progress atomic.Int64
 	data := frand.Bytes(3000)
 	obj := NewEmptyObject()
-	if err := sdk.Upload(t.Context(), &obj, bytes.NewReader(data), WithRedundancy(hookData, hookParity), WithUploadProgress(func(ShardProgress) { progress++ })); err != nil {
+	if err := sdk.Upload(t.Context(), &obj, bytes.NewReader(data), WithRedundancy(hookData, hookParity), WithUploadProgress(func(ShardProgress) { progress.Add(1) })); err != nil {
 		t.Fatal(err)
 	}
 	up := waitEvent(t, uploads)
 	if up.ObjectID != obj.ID() || up.Size != uint64(len(data)) || up.Slabs != 1 {
 		t.Fatalf("unexpected upload event %+v", up)
-	} else if up.ShardsAcknowledged != hookData+hookParity || progress != hookData+hookParity {
-		t.Fatalf("expected %d shards, event %d, progress %d", hookData+hookParity, up.ShardsAcknowledged, progress)
+	} else if up.ShardsAcknowledged != hookData+hookParity || progress.Load() != int64(hookData+hookParity) {
+		t.Fatalf("expected %d shards, event %d, progress %d", hookData+hookParity, up.ShardsAcknowledged, progress.Load())
 	} else if up.Elapsed <= 0 {
 		t.Fatal("expected elapsed time")
 	}

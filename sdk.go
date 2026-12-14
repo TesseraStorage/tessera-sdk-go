@@ -27,7 +27,15 @@ import (
 
 // pinBatchSize is the maximum number of slabs sent to the indexer in a
 // single PinSlabs request.
-const pinBatchSize = 50
+//
+// Lowered from 50 to 10 on 2026-12-13. The live indexer's application API runs
+// an http.Server with WriteTimeout=30s (cmd/indexd/run.go, appAPI), and a
+// 50-slab PinSlabs batch measured 42-66s against the live fleet for a 640-slab
+// object, so every large upload died with "failed to pin slabs: HTTP 502"
+// after the connection was cut mid-response. At the observed ~1.3s/slab this
+// keeps each batch well under the server's write deadline; total pin time is
+// unchanged.
+const pinBatchSize = 10
 
 type (
 	// A HostClient talks to storage hosts.
@@ -141,6 +149,12 @@ type (
 		// wrapHosts, when set by WithHostClient, decorates `hosts` once the real client exists.
 		wrapHosts  func(HostClient) HostClient
 		hostsCache *hostCache
+
+		// rankHosts turns on the client's use of indexd's published host ranks
+		// (R1 egress for reads, R2 ingress for writes) when ordering hosts.
+		// Off by default: it changes host ordering for every existing user of
+		// the library. See WithHostRanking.
+		rankHosts bool
 
 		// newHosts builds a host client over a host store. Production builds a
 		// real client. Tests override it so every download uses the same mock,
@@ -1541,6 +1555,21 @@ func WithLogger(log *zap.Logger) Option {
 	}
 }
 
+// WithHostRanking enables ordering hosts by the ranks indexd publishes for them:
+// R1 (egress: cheapest + fastest) for downloads, R2 (ingress: fastest to write)
+// for uploads. Failure rate still sorts first; ranks only break ties among hosts
+// with the same failure history, and hosts with no published rank fall through to
+// the throughput ordering.
+//
+// The rank ordering exists in client/v2 behind the Provider.Q1/Q2 switches,
+// which default off. Nothing in this SDK ever set them, so the ranks the server
+// publishes were fetched and ignored. This option is how a caller opts in.
+func WithHostRanking() Option {
+	return func(s *SDK) {
+		s.rankHosts = true
+	}
+}
+
 func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, error) {
 	sdk := &SDK{
 		appKey:     appKey,
@@ -1555,7 +1584,11 @@ func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, erro
 	}
 
 	// create the host client
-	sdk.hosts = client.New(client.NewProvider(sdk.hostsCache), sdk.log.Named("client"))
+	prov := client.NewProvider(sdk.hostsCache)
+	if sdk.rankHosts {
+		prov.Q1, prov.Q2 = true, true
+	}
+	sdk.hosts = client.New(prov, sdk.log.Named("client"))
 	// Apply WithHostClient after the transport exists, so the wrapper receives
 	// a fully configured client.
 	if sdk.wrapHosts != nil {
@@ -1569,7 +1602,11 @@ func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, erro
 	// the write client above.
 	if sdk.newHosts == nil {
 		sdk.newHosts = func(store *hostCache) hostClient {
-			hc := hostClient(client.New(client.NewProvider(store), sdk.log.Named("client")))
+			prov := client.NewProvider(store)
+			if sdk.rankHosts {
+				prov.Q1, prov.Q2 = true, true
+			}
+			hc := hostClient(client.New(prov, sdk.log.Named("client")))
 			if sdk.wrapHosts != nil {
 				if wrapped := sdk.wrapHosts(hc); wrapped != nil {
 					hc = wrapped

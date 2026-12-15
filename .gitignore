@@ -4,3 +4,6 @@ GeoLite2-City.mmdb
 
 go.work
 go.work.sum
+
+# internal agent notes -- never published
+AGENTS.md

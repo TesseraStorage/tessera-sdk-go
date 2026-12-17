@@ -14,6 +14,10 @@ import (
 // the current state's commitment hash.
 var ErrCommitmentMismatch = errors.New("commitment hash mismatch")
 
+// ErrV1BlockAfterRequireHeight is returned when a v1 block is submitted after
+// the v2 require height.
+var ErrV1BlockAfterRequireHeight = errors.New("v1 blocks are not allowed after v2 hardfork is complete")
+
 // ValidateHeader validates bh in the context of s.
 func ValidateHeader(s State, bh types.BlockHeader) error {
 	if bh.ParentID != s.Index.ID {
@@ -82,6 +86,9 @@ func validateMinerPayouts(s State, b types.Block) error {
 
 // ValidateOrphan validates b in the context of s.
 func ValidateOrphan(s State, b types.Block) error {
+	if b.V2 == nil && s.childHeight() >= s.Network.HardforkV2.RequireHeight {
+		return ErrV1BlockAfterRequireHeight
+	}
 	var weight uint64
 	for _, txn := range b.Transactions {
 		weight += s.TransactionWeight(txn)
@@ -543,6 +550,9 @@ func validateV2CurrencyOverflow(ms *MidState, txn types.V2Transaction) error {
 		add(ms.base.V2FileContractTax(fc))
 	}
 
+	for _, sci := range txn.SiacoinInputs {
+		add(sci.Parent.SiacoinOutput.Value)
+	}
 	for _, sco := range txn.SiacoinOutputs {
 		add(sco.Value)
 	}

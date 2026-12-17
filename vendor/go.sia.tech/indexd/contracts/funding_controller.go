@@ -87,27 +87,28 @@ type FundingDecision struct {
 // disarmed, with the clamp, step cap, cooldown, and staleness defaults.
 func DefaultFundingControllerState() FundingControllerState {
 	return FundingControllerState{
-		TargetUSD:       perHostPrefundUSD,
-		FallbackUSD:     0.012,
+		TargetUSD:       centPerBagUSD,
+		FallbackUSD:     0.48,
 		UpperBound:      11,
 		LowerBound:      9,
 		UpperBoundRatio: 0.4,
 		LowerBoundRatio: 0.0,
-		StepUSD:         0.0001145,
+		StepUSD:         0.00458,
 		StepPct:         0.01,
 		StaleHours:      int(FundingControllerMaxAge / time.Hour),
 		Armed:           false,
-		MinTargetUSD:    0.0005725,
-		MaxTargetUSD:    0.012,
-		MaxStepUSD:      0.0001145,
+		MinTargetUSD:    0.0229,
+		MaxTargetUSD:    0.48,
+		MaxStepUSD:      0.00458,
 		CooldownHours:   0,
 	}
 }
 
 // probeReportLimits mirrors tessera-sdk's ShardFailuresReport.limits
-// (ValidityLimits). min_shards_per_slab is parsed but no longer required or
-// divided by: the funding band is a refusal COUNT per slab, so this field has
-// no bearing on the decision. It is kept so a real probe report still decodes.
+// (ValidityLimits). min_shards_per_slab is the denominator for the ratio
+// band: how many shard reads a slab needs to reconstruct, same number for
+// every slab in a given deployment (MIN_SHARDS_PER_SLAB in benchmark.rs,
+// currently 10).
 type probeReportLimits struct {
 	MinShardsPerSlab int `json:"min_shards_per_slab"` //nolint:tagliatelle // external probe report
 }
@@ -200,6 +201,11 @@ func DecideFundingController(in FundingControllerInput) FundingDecision {
 		d.Reason = "controller settings are not usable"
 		return d
 	}
+	if in.State.UpperBoundRatio <= in.State.LowerBoundRatio || in.State.LowerBoundRatio < 0 {
+		d.ExitCode = FundingControllerExitError
+		d.Reason = "controller ratio band settings are not usable"
+		return d
+	}
 
 	peak := *rep.PeakFundRefusalsPerSlab
 	if peak < 0 {
@@ -207,12 +213,13 @@ func DecideFundingController(in FundingControllerInput) FundingDecision {
 		return d
 	}
 	d.Peak = peak
-	// limits.min_shards_per_slab is parsed but no longer required, and is not
-	// divided by: the band is a refusal COUNT per slab, not a ratio. Dividing
-	// a count by a fixed 10 is a constant rescale that decides nothing, and
-	// requiring the field rejected otherwise-usable reports.
+	if rep.Limits.MinShardsPerSlab <= 0 {
+		d.Reason = "rejected: limits.min_shards_per_slab is required and must be positive"
+		return d
+	}
+	ratio := float64(peak) / float64(rep.Limits.MinShardsPerSlab)
 
-	proposed, direction := stepTarget(in.State, peak)
+	proposed, direction := stepTarget(in.State, ratio)
 	d.ProposedTarget = proposed
 	d.Direction = direction
 	d.WrittenTarget = in.State.TargetUSD
@@ -263,7 +270,7 @@ func cooledDown(state FundingControllerState, finished time.Time) bool {
 	return finished.Sub(state.LastAppliedAt.UTC()) < time.Duration(state.CooldownHours)*time.Hour
 }
 
-func stepTarget(state FundingControllerState, peak int) (float64, string) {
+func stepTarget(state FundingControllerState, ratio float64) (float64, string) {
 	if state.StepPct <= 0 {
 		return roundUSD(state.TargetUSD), "unchanged"
 	}
@@ -277,10 +284,10 @@ func stepTarget(state FundingControllerState, peak int) (float64, string) {
 	proposed := state.TargetUSD
 	direction := "unchanged"
 	switch {
-	case peak >= state.UpperBound:
+	case ratio >= state.UpperBoundRatio:
 		proposed = state.TargetUSD + step
 		direction = "up"
-	case peak <= state.LowerBound:
+	case ratio <= state.LowerBoundRatio:
 		proposed = state.TargetUSD - step
 		direction = "down"
 	default:

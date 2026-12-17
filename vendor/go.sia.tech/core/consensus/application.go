@@ -426,6 +426,9 @@ func (ms *MidState) createImmatureSiacoinElement(id types.SiacoinOutputID, sco t
 func (ms *MidState) spendSiacoinElement(sce types.SiacoinElement, txid types.TransactionID) {
 	sced := ms.recordSiacoinElement(sce.ID)
 	sced.SiacoinElement = sce.Copy()
+	if sce.StateElement.LeafIndex == types.UnassignedLeafIndex {
+		sced.SiacoinElement.StateElement.MerkleProof = nil // ephemeral elements have no proof yet
+	}
 	sced.Spent = true
 	ms.spends[sce.ID] = txid
 }
@@ -454,6 +457,9 @@ func (ms *MidState) createSiafundElement(id types.SiafundOutputID, sfo types.Sia
 func (ms *MidState) spendSiafundElement(sfe types.SiafundElement, txid types.TransactionID) {
 	sfed := ms.recordSiafundElement(sfe.ID)
 	sfed.SiafundElement = sfe.Copy()
+	if sfe.StateElement.LeafIndex == types.UnassignedLeafIndex {
+		sfed.SiafundElement.StateElement.MerkleProof = nil // ephemeral elements have no proof yet
+	}
 	sfed.Spent = true
 	ms.spends[sfe.ID] = txid
 }

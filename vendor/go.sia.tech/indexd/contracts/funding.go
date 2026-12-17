@@ -42,38 +42,39 @@ const (
 	// exists (still pinned/not built).
 	egressPriceCeilingHastingsPerByte = 1.0552e16 //nolint:unused // kept in sync with dataplane/hostfilter/cycletarget.go's copy, see comment there
 
-	// perHostPrefundUSD is the flat per-host prefund SEED: the USD figure
-	// deposited to each host in a client's tray when the funding controller
-	// has never produced a target (fresh database, disarmed, or a read with
-	// no prior good value). It is a seed only -- the live value is
-	// global_settings.funding_controller_target_usd, which is also USD per
-	// host (slot 38, funding_controller_per_host) and is adjusted in small
-	// steps by cmd/fundingcontrol.
-	//
-	// Derivation, kept as history rather than as a live formula: sized to
-	// starve a host priced at egressPriceCeilingHastingsPerByte partway
-	// through one funding cycle --
-	//   observedRaceRateBytesPerSec * ceilingPrice * targetStarveSeconds
-	// = 1.928 SC = $0.001146 at the 2026-11-29 SC/USD rate, rounded here to
-	// 0.001145. A host priced AT the ceiling, serving at the observed rate,
-	// drains to zero at ~40s; cheaper hosts last longer on the same flat
-	// budget. Nothing multiplies this by tray size: a host's funding needs do
-	// not depend on how many hosts share its client's tray. Not a shared
-	// account cap -- customer balance is still debited only on metered
-	// push/pull/store. Service-account funding
-	// (serviceAccountFundTargetBytes above) is unaffected.
-	perHostPrefundUSD = 0.001145
+	// centPerBagUSD is the per-bag prefund target. Refactored 2026-11-29
+	// away from the old "multiplier off a $0.72 breakeven" scheme (which
+	// was never shown to bite mid-cycle on real expensive/fast hosts --
+	// see money/artifacts/HANDOFF-session-2026-11-29.md) to a target
+	// explicitly sized to starve a host priced at egressPriceCeilingHastingsPerByte
+	// partway through one funding cycle:
+	//   per-host target = observedRaceRateBytesPerSec * ceilingPrice * targetStarveSeconds
+	// Observed race rate = 4.356 MiB/s (shard-refusal-probe pass-2,
+	// 2026-11-29, tonight's actual fastest/priciest active host). Target
+	// starve point = 40s = 33% into the 120s maintenanceFrequency cycle,
+	// per explicit direction. At today's SC/USD rate (0.000594355):
+	//   per-host target = 1.928 SC = $0.001146 -> centPerBagUSD = $0.001146 * offer_n(40) = $0.0458
+	// This is a flat per-host figure (same for every host in the bag,
+	// cheap or expensive) -- a host priced AT the ceiling, serving at the
+	// observed rate, drains to zero at ~40s; cheaper hosts last longer on
+	// the same flat budget. Not a shared account cap -- customer balance is
+	// still debited only on metered push/pull/store. Service-account
+	// funding (serviceAccountFundTargetBytes above) is unaffected. MUST
+	// track dataplane/hostfilter/cycletarget.go's copy of this constant
+	// exactly -- keep both in sync by hand.
+	centPerBagUSD = 0.0458
 )
 
 // FundingControllerState is the live, DB-backed funding controller state
-// (global_settings.funding_controller_*, 2026-12-01). Every USD value here is
-// PER HOST (slot 38, funding_controller_per_host): the flat prefund deposited
-// to each host a client's tray contains. Tray/bag size decides WHICH hosts
-// get funded, never how much any one of them gets -- there is no bag total
-// anywhere in this mechanism.
+// (global_settings.funding_controller_*, 2026-12-01). Replaces the
+// hand-edited centPerBagUSD constant above as the value
+// customerHostFundTarget actually uses -- centPerBagUSD stays defined for
+// now as the DEFAULT TargetUSD a fresh/never-adjusted row holds (see the
+// migration default) and as documentation of the derivation history; it is
+// no longer read directly by customerHostFundTarget.
 //
 // PURPOSE: this mechanism exists to deliberately starve SOME OF the most
-// expensive hosts in a tray during any download that runs longer than one
+// expensive hosts in a bag during any download that runs longer than one
 // funding cycle (in practice 2+ cycles, since a download's start can't be
 // predicted relative to the cycle boundary). A slab is recoverable from a
 // subset of its shards, so when an expensive host's flat per-cycle prefund
@@ -91,29 +92,32 @@ const (
 // added on the way up and subtracted on the way down, and then capped by
 // MaxStepUSD and clamped into [MinTargetUSD, MaxTargetUSD].
 //
-// FallbackUSD is legacy and unread. A stale measurement HOLDS the last
-// accepted target instead of jumping to a fallback. While disarmed,
-// EffectiveTargetUSD returns perHostPrefundUSD (0.001145) even if an earlier
-// armed measurement has aged out. A nil LastMeasurementAt is not stale. A
-// failed read of this row does not use FallbackUSD either; see
-// customerHostFundTarget.
+// FallbackUSD replaces TargetUSD only when the controller is armed, a
+// measurement was accepted, and that measurement is older than StaleHours.
+// While disarmed, EffectiveTargetUSD returns centPerBagUSD (0.0458) even
+// if an earlier armed measurement has aged out. A nil LastMeasurementAt is
+// not stale. A failed read of this row does not use FallbackUSD either;
+// see customerHostFundTarget.
 //
 // StaleHours defaults to FundingControllerMaxAge (36h), three times
 // FundingControllerCadence (12h). Armed defaults to false, so a fresh or
 // migrated database keeps today's 0.0458 target until an operator sets
 // armed.
 type FundingControllerState struct {
-	// TargetUSD is the current per-host prefund target the reducer is
-	// holding. What perHostPrefundUSD seeds, except mutable and DB-backed.
+	// TargetUSD is the current per-bag prefund target the reducer is
+	// holding. What centPerBagUSD used to be, except mutable.
 	TargetUSD float64
-	// FallbackUSD is legacy and no longer read: a stale measurement holds
-	// the last accepted target rather than jumping to a fallback. Kept for
-	// schema compatibility and so dashboards still have a value.
+	// FallbackUSD replaces TargetUSD when LastMeasurementAt is set and older
+	// than StaleHours. It is not used when LastMeasurementAt is nil, and it
+	// is not used when the row cannot be read. The default is 0.48.
 	FallbackUSD float64
-	// UpperBound is the peak_fund_refusals_per_slab COUNT at or above which
-	// the target steps up. LowerBound is the count at or below which it
-	// steps down. A count strictly between them leaves the target unchanged.
-	// Defaults 11 and 9. These are the band the reducer actually reads.
+	// UpperBound is the peak at or above which the target steps up.
+	// LowerBound is the peak at or below which it steps down. A peak
+	// strictly between them leaves the target unchanged. Defaults 11 and 9.
+	// DEPRECATED as of the ratio band (2026-12-07): no longer read by the
+	// reducer's band decision. Left in place, unused, so existing rows and
+	// any dashboard reading them keep a value -- same reasoning as StepUSD
+	// below. See UpperBoundRatio/LowerBoundRatio.
 	UpperBound int
 	LowerBound int
 	// StepUSD is the legacy fixed-dollar step. No longer used to compute
@@ -140,11 +144,10 @@ type FundingControllerState struct {
 	// Armed gates writes and the customer target. false is the default, on
 	// a fresh database and after the migration. While false, fundingcontrol
 	// audits the decision and does not change TargetUSD, and
-	// EffectiveTargetUSD returns perHostPrefundUSD.
+	// EffectiveTargetUSD returns centPerBagUSD.
 	Armed bool
-	// MinTargetUSD and MaxTargetUSD clamp every step, in USD per host.
-	// Defaults are 0.0005725 and 0.012. MaxTargetUSD is also enforced
-	// independently at the spender (customerHostFundTarget).
+	// MinTargetUSD and MaxTargetUSD clamp every step. Defaults are 0.0229
+	// and 0.48.
 	MinTargetUSD float64
 	MaxTargetUSD float64
 	// MaxStepUSD is the largest move one accepted report may apply. The
@@ -163,48 +166,52 @@ type FundingControllerState struct {
 	// LastAppliedAt is the probe finished_at of the last run that changed
 	// TargetUSD.
 	LastAppliedAt *time.Time
-	// UpperBoundRatio and LowerBoundRatio are the retired ratio-based band
-	// (2026-12-07 to 2026-12-12). No longer read: dividing a refusal count by
-	// a fixed min_shards_per_slab is a constant rescale that decides nothing,
-	// and it made a report without that field unusable. Retained for schema
-	// compatibility and so any dashboard reading them keeps a value.
+	// UpperBoundRatio and LowerBoundRatio are the ratio-based band
+	// (2026-12-07), replacing UpperBound/LowerBound as what the reducer's
+	// band decision actually reads. The ratio is
+	// peak_fund_distinct_hosts_per_slab / min_shards_per_slab -- distinct
+	// hosts refused for lack of funds in the worst slab of a download,
+	// over the minimum shard count that slab needs to reconstruct. Both
+	// numerator and denominator come from the probe report (schema 2);
+	// the host-level dedup (one host can only ever refuse once per slab)
+	// is enforced upstream in tessera-sdk's download path (PR #9,
+	// 2026-12-03/04), not here. Defaults 0.4 and 0.0 are a direct
+	// translation of the raw-count band (4/10, 0/10) the operator had live
+	// at migration time -- see migrateFundingControllerRatioBand.
 	UpperBoundRatio float64
 	LowerBoundRatio float64
 }
 
-// EffectiveTargetUSD returns the per-host prefund target to use right now.
-// Disarmed always returns perHostPrefundUSD (0.001145). Armed returns
-// TargetUSD -- INCLUDING when the last accepted measurement is older than
-// StaleHours. A stale measurement holds the last accepted target; it never
-// jumps to FallbackUSD, which is why FallbackUSD is now unread. A nil
+// EffectiveTargetUSD returns the per-bag prefund target to use right now.
+// Disarmed always returns centPerBagUSD (0.0458), including after an
+// earlier armed measurement has aged past StaleHours. That path does not
+// return FallbackUSD and does not return a target the reducer stepped
+// while armed. Armed returns TargetUSD, or FallbackUSD when
+// LastMeasurementAt is set and older than StaleHours. A nil
 // LastMeasurementAt is not stale: the seeded target stands until a
-// measurement is accepted. Staleness is surfaced as an alert instead of as
-// a silent target change.
+// measurement is accepted.
 func (s FundingControllerState) EffectiveTargetUSD(now time.Time) float64 {
 	if !s.Armed {
-		return perHostPrefundUSD
+		return centPerBagUSD
+	}
+	if s.LastMeasurementAt != nil && now.Sub(*s.LastMeasurementAt) > time.Duration(s.StaleHours)*time.Hour {
+		return s.FallbackUSD
 	}
 	return s.TargetUSD
 }
 
 // customerHostFundTarget returns the flat per-host customer-account prefund
-// target: the funding controller's effective USD per host, clamped to the
-// stored per-host ceiling, converted to SC at rate (USD per SC).
+// target: the funding controller's effective USD, split across the live bag
+// size (cm.currentOfferN, falling back to 40), converted to SC at rate
+// (USD per SC).
 //
-// NO TRAY/BAG TERM. A host's funding need does not depend on how many other
-// hosts share its client's tray, so this no longer divides by offer_n. The
-// same host gets the same prefund whatever client it is serving.
-//
-// Read errors do not return zero and do not jump to a fallback. A zero
-// target would stop customer deposits for the pass. On a read error this
-// uses the last effective USD this process successfully read, clamped by the
-// ceiling that came with it. If this process has never read one, it uses
-// perHostPrefundUSD (0.001145) and no ceiling. The error is logged on a
-// cache miss. cmd/fundingcontrol documents the same rule.
-//
-// The clamp is deliberate and independent of the controller's own decision:
-// a hand-edited global_settings row above MaxTargetUSD must still not deposit
-// more than the ceiling.
+// Read errors do not return zero and do not switch to FallbackUSD. A zero
+// target would stop customer deposits for the pass. FallbackUSD (0.48) is
+// about ten times today's target and is only for an armed measurement that
+// was accepted and then went stale. On a read error this uses the last
+// effective USD this process successfully read. If this process has never
+// read one, it uses centPerBagUSD (0.0458). The error is logged on a cache
+// miss. cmd/fundingcontrol documents the same rule.
 //
 // The result is cached for customerFundUSDCacheTTL. PlanAccounts calls
 // this once per funding pass. ContractFundTarget calls it once per
@@ -217,19 +224,8 @@ func (s FundingControllerState) EffectiveTargetUSD(now time.Time) float64 {
 // is not fresh and positive, and the callers already skip customer
 // deposits in that case.
 func (cm *ContractManager) customerHostFundTarget(rate float64) types.Currency {
-	usd, maxUSD := cm.customerFundUSD(time.Now())
-	// tray_size is logged for context only: the prefund is the same per host
-	// whatever the tray size, which is the whole point of the per-host unit.
-	cm.log.Debug("customer fund target resolved",
-		zap.Float64("usd_per_host", usd),
-		zap.Float64("ceiling_usd", maxUSD),
-		zap.Int("tray_size", cm.currentOfferN()))
-	if maxUSD > 0 && usd > maxUSD {
-		cm.log.Warn("customer fund target is above the per-host ceiling; clamping",
-			zap.Float64("target_usd", usd), zap.Float64("ceiling_usd", maxUSD))
-		usd = maxUSD
-	}
-	return siacoinsFromUSD(usd, rate)
+	usd := cm.customerFundUSD(time.Now())
+	return siacoinsFromUSD(usd/float64(cm.currentOfferN()), rate)
 }
 
 // customerFundUSDCacheTTL is how long one successful or failed read is
@@ -237,39 +233,38 @@ func (cm *ContractManager) customerHostFundTarget(rate float64) types.Currency {
 // whole 2-minute maintenance cycle.
 const customerFundUSDCacheTTL = 45 * time.Second
 
-// customerFundUSDSnapshot is one cached per-host USD target and its ceiling.
+// customerFundUSDSnapshot is one cached effective per-bag USD.
 type customerFundUSDSnapshot struct {
 	usd     float64
-	maxUSD  float64
 	expires time.Time
 }
 
-func (cm *ContractManager) customerFundUSD(now time.Time) (usd, maxUSD float64) {
+func (cm *ContractManager) customerFundUSD(now time.Time) float64 {
 	if snap := cm.customerFundUSDCache.Load(); snap != nil && now.Before(snap.expires) {
-		return snap.usd, snap.maxUSD
+		return snap.usd
 	}
 	state, err := cm.store.FundingControllerState()
+	var usd float64
 	if err != nil {
 		if last := cm.lastGoodCustomerFundUSD.Load(); last != nil {
-			usd, maxUSD = last.usd, last.maxUSD
+			usd = *last
 			cm.log.Error("funding controller state read failed; using last known good customer target",
 				zap.Error(err), zap.Float64("target_usd", usd))
 		} else {
-			usd = perHostPrefundUSD
-			cm.log.Error("funding controller state read failed; no last known good customer target; using perHostPrefundUSD",
+			usd = centPerBagUSD
+			cm.log.Error("funding controller state read failed; no last known good customer target; using centPerBagUSD",
 				zap.Error(err), zap.Float64("target_usd", usd))
 		}
 	} else {
 		usd = state.EffectiveTargetUSD(now)
-		maxUSD = state.MaxTargetUSD
-		cm.lastGoodCustomerFundUSD.Store(&customerFundUSDSnapshot{usd: usd, maxUSD: maxUSD})
+		remembered := usd
+		cm.lastGoodCustomerFundUSD.Store(&remembered)
 	}
 	cm.customerFundUSDCache.Store(&customerFundUSDSnapshot{
 		usd:     usd,
-		maxUSD:  maxUSD,
 		expires: now.Add(customerFundUSDCacheTTL),
 	})
-	return usd, maxUSD
+	return usd
 }
 
 // AttachPools attaches all pending pool attachments for the given host.

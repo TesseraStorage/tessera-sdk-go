@@ -113,8 +113,8 @@ func defaultIndexerCfg(log *zap.Logger) *indexerCfg {
 			// its own WithContractOptions -- later options win (see below).
 			contracts.WithPoolFundingDisabled(true),
 			contracts.WithPruneIntervalSuccess(500 * time.Millisecond),
-			// Customer-account funding prices a flat per-host USD prefund
-			// (perHostPrefundUSD) into SC with this rate. 0.5 USD/SC
+			// Customer-account funding prices a flat USD prefund
+			// (centPerBagUSD / offer_n) into SC with this rate. 0.5 USD/SC
 			// turned today's $0.001145/host into 0.00229 SC. A full-sector
 			// read at TestHostPrices (500 SC/TB egress) costs ~0.002097 SC,
 			// so one read fits and a second does not. TestHostClientParallel

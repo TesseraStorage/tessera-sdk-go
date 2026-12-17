@@ -580,10 +580,6 @@ FOR EACH STATEMENT EXECUTE FUNCTION shared_objects_maintain_totals();
 
 	// host_block_events: minimal audit trail for blocklisting decisions. Slot 37.
 	migrateHostBlockEvents,
-
-	// funding_controller_per_host: converts every funding-controller column
-	// from per-bag USD to USD per host. Slot 38.
-	migrateFundingControllerPerHost,
 }
 
 // appendReadyMigrationSQL is the upgrade from db_version 29

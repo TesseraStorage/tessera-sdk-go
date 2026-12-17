@@ -115,14 +115,12 @@ type Manager struct {
 	log *zap.Logger
 
 	txpool struct {
-		txns           []types.Transaction
-		v2txns         []types.V2Transaction
-		indices        map[types.TransactionID]int
-		ms             *consensus.MidState
-		weight         uint64
-		medianFee      *types.Currency
-		lastReverted   []types.Transaction
-		lastRevertedV2 []types.V2Transaction
+		txns      []types.Transaction
+		v2txns    []types.V2Transaction
+		indices   map[types.TransactionID]int
+		ms        *consensus.MidState
+		weight    uint64
+		medianFee *types.Currency
 	}
 
 	// guards scratchpad and txpool
@@ -433,6 +431,23 @@ func (m *Manager) revertTip(sp StoreScratchpad) error {
 	cru := consensus.RevertBlock(cs, b, *bs)
 	sp.RevertBlock(cs, cru)
 	m.revertPoolUpdate(cru, cs)
+
+	// re-add the block's txns so that subsequent applies update their proofs;
+	// skip fee-less ones (e.g. coinbase) to prevent spam
+	var txns []types.Transaction
+	for _, txn := range b.Transactions {
+		if len(txn.MinerFees) > 0 {
+			txns = append(txns, txn)
+		}
+	}
+	var v2txns []types.V2Transaction
+	for _, txn := range b.V2Transactions() {
+		if !txn.MinerFee.IsZero() {
+			v2txns = append(v2txns, txn)
+		}
+	}
+	m.txpool.txns = append(txns, m.txpool.txns...)
+	m.txpool.v2txns = append(v2txns, m.txpool.v2txns...)
 	return nil
 }
 
@@ -546,24 +561,6 @@ func (m *Manager) reorgTo(sp StoreScratchpad, index types.ChainIndex) error {
 	// invalidate txpool caches
 	m.txpool.ms = nil
 	m.txpool.medianFee = nil
-	if len(revert) > 0 {
-		b, _, _ := sp.Block(revert[0].ID)
-		m.txpool.lastReverted = m.txpool.lastReverted[:0]
-		// prevent coinbase transactions from spamming the pool
-		for _, txn := range b.Transactions {
-			if len(txn.MinerFees) == 0 {
-				continue
-			}
-			m.txpool.lastReverted = append(m.txpool.lastReverted, txn)
-		}
-		m.txpool.lastRevertedV2 = m.txpool.lastRevertedV2[:0]
-		for _, txn := range b.V2Transactions() {
-			if txn.MinerFee.IsZero() {
-				continue
-			}
-			m.txpool.lastRevertedV2 = append(m.txpool.lastRevertedV2, txn)
-		}
-	}
 	return nil
 }
 
@@ -734,7 +731,6 @@ func (m *Manager) revalidatePool(ss StoreSnapshot) {
 		delete(m.txpool.indices, txid)
 	}
 	m.txpool.ms = consensus.NewMidState(tip)
-	m.txpool.txns = append(m.txpool.txns, m.txpool.lastReverted...)
 	m.txpool.weight = 0
 	filtered := m.txpool.txns[:0]
 	for _, txn := range m.txpool.txns {
@@ -755,7 +751,6 @@ func (m *Manager) revalidatePool(ss StoreSnapshot) {
 	}
 	m.txpool.txns = filtered
 
-	m.txpool.v2txns = append(m.txpool.v2txns, m.txpool.lastRevertedV2...)
 	v2filtered := m.txpool.v2txns[:0]
 	for _, txn := range m.txpool.v2txns {
 		id := txn.ID()
@@ -774,46 +769,50 @@ func (m *Manager) revalidatePool(ss StoreSnapshot) {
 	m.txpool.v2txns = v2filtered
 }
 
+// blockMedianFee returns the highest per-weight fee such that at least 75% of
+// b's max weight paid that much or more. Unused space counts as zero-fee.
+func blockMedianFee(cs consensus.State, b types.Block) types.Currency {
+	type weightedFee struct {
+		weight uint64
+		fee    types.Currency
+	}
+	var fees []weightedFee
+	for _, txn := range b.Transactions {
+		w := cs.TransactionWeight(txn)
+		fees = append(fees, weightedFee{w, txn.TotalFees().Div64(w)})
+	}
+	for _, txn := range b.V2Transactions() {
+		w := cs.V2TransactionWeight(txn)
+		fees = append(fees, weightedFee{w, txn.MinerFee.Div64(w)})
+	}
+	// account for the remaining space in the block, for which no fees were paid
+	remaining := cs.MaxBlockWeight()
+	for _, wf := range fees {
+		remaining -= wf.weight
+	}
+	fees = append(fees, weightedFee{remaining, types.ZeroCurrency})
+	sort.Slice(fees, func(i, j int) bool { return fees[i].fee.Cmp(fees[j].fee) < 0 })
+	var progress uint64
+	var i int
+	for i = range fees {
+		if progress += fees[i].weight; progress > cs.MaxBlockWeight()/4 {
+			break
+		}
+	}
+	return fees[i].fee
+}
+
 func (m *Manager) computeMedianFee(ss StoreSnapshot) types.Currency {
 	if m.txpool.medianFee != nil {
 		return *m.txpool.medianFee
 	}
 
-	calculateBlockMedianFee := func(cs consensus.State, b types.Block) types.Currency {
-		type weightedFee struct {
-			weight uint64
-			fee    types.Currency
-		}
-		var fees []weightedFee
-		for _, txn := range b.Transactions {
-			fees = append(fees, weightedFee{cs.TransactionWeight(txn), txn.TotalFees()})
-		}
-		for _, txn := range b.V2Transactions() {
-			fees = append(fees, weightedFee{cs.V2TransactionWeight(txn), txn.MinerFee})
-		}
-		// account for the remaining space in the block, for which no fees were paid
-		remaining := cs.MaxBlockWeight()
-		for _, wf := range fees {
-			remaining -= wf.weight
-		}
-		fees = append(fees, weightedFee{remaining, types.ZeroCurrency})
-		sort.Slice(fees, func(i, j int) bool { return fees[i].fee.Cmp(fees[j].fee) < 0 })
-		var progress uint64
-		var i int
-		for i = range fees {
-			// use the 75th percentile
-			if progress += fees[i].weight; progress > cs.MaxBlockWeight()/4 {
-				break
-			}
-		}
-		return fees[i].fee
-	}
 	prevFees := make([]types.Currency, 0, 10)
 	for i := uint64(0); i < 10; i++ {
 		index, ok1 := ss.BestIndex(ss.TipState().Index.Height - i)
 		b, _, cs, ok2 := blockAndParent(ss, index.ID)
 		if ok1 && ok2 {
-			prevFees = append(prevFees, calculateBlockMedianFee(cs, b))
+			prevFees = append(prevFees, blockMedianFee(cs, b))
 		}
 	}
 	sort.Slice(prevFees, func(i, j int) bool { return prevFees[i].Cmp(prevFees[j]) < 0 })
@@ -860,27 +859,34 @@ func (m *Manager) computeParentMap() map[types.Hash256]int {
 
 func updateTxnProofs(txn *types.V2Transaction, updateElementProof func(*types.StateElement), numLeaves uint64) (valid bool) {
 	valid = true
-	updateProof := func(e *types.StateElement) {
-		valid = valid && e.LeafIndex < numLeaves
-		if !valid || e.LeafIndex == types.UnassignedLeafIndex {
+	// only siacoin and siafund inputs may spend ephemeral elements; file
+	// contracts and chain indices must always exist in the accumulator
+	updateProof := func(e *types.StateElement, allowEphemeral bool) {
+		if !valid {
+			return
+		} else if e.LeafIndex == types.UnassignedLeafIndex {
+			valid = allowEphemeral
+			return
+		} else if e.LeafIndex >= numLeaves {
+			valid = false
 			return
 		}
 		*e = e.Copy()
 		updateElementProof(e)
 	}
 	for i := range txn.SiacoinInputs {
-		updateProof(&txn.SiacoinInputs[i].Parent.StateElement)
+		updateProof(&txn.SiacoinInputs[i].Parent.StateElement, true)
 	}
 	for i := range txn.SiafundInputs {
-		updateProof(&txn.SiafundInputs[i].Parent.StateElement)
+		updateProof(&txn.SiafundInputs[i].Parent.StateElement, true)
 	}
 	for i := range txn.FileContractRevisions {
-		updateProof(&txn.FileContractRevisions[i].Parent.StateElement)
+		updateProof(&txn.FileContractRevisions[i].Parent.StateElement, false)
 	}
 	for i := range txn.FileContractResolutions {
-		updateProof(&txn.FileContractResolutions[i].Parent.StateElement)
+		updateProof(&txn.FileContractResolutions[i].Parent.StateElement, false)
 		if sp, ok := txn.FileContractResolutions[i].Resolution.(*types.V2StorageProof); ok {
-			updateProof(&sp.ProofIndex.StateElement)
+			updateProof(&sp.ProofIndex.StateElement, false)
 		}
 	}
 	return
@@ -910,6 +916,30 @@ func spendsElement(txn types.V2Transaction) bool {
 		len(txn.FileContractResolutions) > 0
 }
 
+// checkV2SetWeight rejects sets with duplicate transactions or whose new
+// weight can't fit in a single block. Transactions already in the pool only
+// count with the weight they add over the pooled version, since IDs don't
+// cover witness data.
+func checkV2SetWeight(cs consensus.State, txns []types.V2Transaction, pooled func(types.TransactionID) (types.V2Transaction, bool)) error {
+	var weight uint64
+	seen := make(map[types.TransactionID]bool)
+	for _, txn := range txns {
+		id := txn.ID()
+		if seen[id] {
+			return fmt.Errorf("duplicate transaction %v in set", id)
+		}
+		seen[id] = true
+		w := cs.V2TransactionWeight(txn)
+		if ptxn, ok := pooled(id); ok {
+			w -= min(w, cs.V2TransactionWeight(ptxn))
+		}
+		if weight += w; weight > cs.MaxBlockWeight() {
+			return errors.New("transaction set exceeds max block weight")
+		}
+	}
+	return nil
+}
+
 func checkEphemeralOutputs(txns []types.V2Transaction) error {
 	sces := make(map[types.SiacoinOutputID]types.SiacoinOutput)
 	for _, txn := range txns {
@@ -935,9 +965,9 @@ func checkEphemeralOutputs(txns []types.V2Transaction) error {
 	return nil
 }
 
-func (m *Manager) revertPoolUpdate(cru consensus.RevertUpdate, cs consensus.State) {
-	// applying a block can make ephemeral elements in the txpool non-ephemeral;
-	// here, we undo that
+// revertEphemeral marks inputs spending elements created in the reverted block
+// as ephemeral again.
+func revertEphemeral(txns []types.V2Transaction, cru consensus.RevertUpdate) {
 	var uncreated map[types.Hash256]bool
 	replaceEphemeral := func(id types.Hash256, e *types.StateElement) {
 		if e.LeafIndex == types.UnassignedLeafIndex {
@@ -969,7 +999,7 @@ func (m *Manager) revertPoolUpdate(cru consensus.RevertUpdate, cs consensus.Stat
 			*e = types.StateElement{LeafIndex: types.UnassignedLeafIndex}
 		}
 	}
-	for _, txn := range m.txpool.v2txns {
+	for _, txn := range txns {
 		for i, si := range txn.SiacoinInputs {
 			replaceEphemeral(types.Hash256(si.Parent.ID), &txn.SiacoinInputs[i].Parent.StateElement)
 		}
@@ -983,6 +1013,12 @@ func (m *Manager) revertPoolUpdate(cru consensus.RevertUpdate, cs consensus.Stat
 			replaceEphemeral(types.Hash256(fcr.Parent.ID), &txn.FileContractResolutions[i].Parent.StateElement)
 		}
 	}
+}
+
+func (m *Manager) revertPoolUpdate(cru consensus.RevertUpdate, cs consensus.State) {
+	// applying a block can make ephemeral elements in the txpool non-ephemeral;
+	// here, we undo that
+	revertEphemeral(m.txpool.v2txns, cru)
 
 	rem := m.txpool.v2txns[:0]
 	for _, txn := range m.txpool.v2txns {
@@ -1328,10 +1364,13 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 		return nil, fmt.Errorf("couldn't determine reorg path from %v to %v: %w", from, to, err)
 	}
 
-	// work on a deep copy of the transactions
+	// work on a deep copy of the transactions; IDs don't depend on proofs, so
+	// compute them once
 	updated = make([]types.V2Transaction, 0, len(txns))
+	ids := make([]types.TransactionID, 0, len(txns))
 	for _, txn := range txns {
 		updated = append(updated, txn.DeepCopy())
+		ids = append(ids, txn.ID())
 	}
 	for _, index := range revert {
 		b, bs, cs, ok := blockAndParent(ss, index.ID)
@@ -1343,9 +1382,10 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 			return nil, fmt.Errorf("failed to overwrite expirations for block %v: %w", index, err)
 		}
 		cru := consensus.RevertBlock(cs, b, *bs)
+		revertEphemeral(updated, cru)
 		for i := range updated {
 			if !updateTxnProofs(&updated[i], cru.UpdateElementProof, cs.Elements.NumLeaves) {
-				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", updated[i].ID())
+				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", ids[i])
 			}
 		}
 	}
@@ -1380,8 +1420,9 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 		}
 
 		rem := updated[:0]
+		remIDs := ids[:0]
 		for i := range updated {
-			if confirmedTxns[updated[i].ID()] {
+			if confirmedTxns[ids[i]] {
 				// remove any transactions that were confirmed in this block
 				continue
 			}
@@ -1411,11 +1452,12 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 			}
 
 			if !updateTxnProofs(&updated[i], cau.UpdateElementProof, cs.Elements.NumLeaves) {
-				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", updated[i].ID())
+				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", ids[i])
 			}
 			rem = append(rem, updated[i])
+			remIDs = append(remIDs, ids[i])
 		}
-		updated = rem
+		updated, ids = rem, remIDs
 	}
 	return
 }
@@ -1499,15 +1541,35 @@ func (m *Manager) UpdateV2TransactionSet(txns []types.V2Transaction, from, to ty
 // proofs will be updated accordingly. The original transactions are not
 // modified and none of their memory is retained.
 func (m *Manager) AddV2PoolTransactions(basis types.ChainIndex, txns []types.V2Transaction) (known bool, _ error) {
+	// stateless checks before taking the lock
+	for _, txn := range txns {
+		if !spendsElement(txn) {
+			return false, fmt.Errorf("v2 transaction %v does not spend any elements", txn.ID())
+		}
+	}
+	if err := checkEphemeralOutputs(txns); err != nil {
+		return false, err
+	} else if err := checkFileContractRevisions(txns); err != nil {
+		return false, err
+	}
+
 	sp, unlock := m.scratchpad()
 	defer unlock()
 	m.revalidatePool(sp)
 
-	// take ownership of Merkle proofs, and update them to the current tip
-	txns = slices.Clone(txns)
-	for i := range txns {
-		txns[i] = txns[i].DeepCopy()
+	// bound the work done by updating proofs
+	pooled := func(id types.TransactionID) (types.V2Transaction, bool) {
+		i, ok := m.txpool.indices[id]
+		if !ok || i >= len(m.txpool.v2txns) {
+			return types.V2Transaction{}, false
+		}
+		return m.txpool.v2txns[i], true
 	}
+	if err := checkV2SetWeight(sp.TipState(), txns, pooled); err != nil {
+		return false, err
+	}
+
+	// update proofs to the current tip
 	txns, err := m.updateV2TransactionProofs(sp, txns, basis, sp.TipState().Index)
 	if err != nil {
 		return false, fmt.Errorf("failed to update set basis: %w", err)

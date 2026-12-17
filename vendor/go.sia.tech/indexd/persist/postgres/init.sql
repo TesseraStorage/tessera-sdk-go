@@ -322,18 +322,15 @@ CREATE TABLE global_settings (
     pins_max_ingress_price DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (pins_max_ingress_price >= 0),
     pins_max_egress_price DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (pins_max_egress_price >= 0),
 
-    -- Funding controller (2026-12-01; units are USD PER HOST since slot 38,
-    -- funding_controller_per_host) -- MUST stay in sync with the migrations
-    -- that add these columns for already-initialized databases
-    -- (persist/postgres/funding_controller_per_host.go). Every value here is
-    -- USD per host: a flat prefund deposited to each host in a client's tray.
-    -- Bag/tray size decides WHICH hosts are funded, never how much each gets.
-    -- See contracts.FundingControllerState for field meaning.
-    funding_controller_target_usd NUMERIC NOT NULL DEFAULT 0.001145 CHECK (funding_controller_target_usd > 0),
-    funding_controller_fallback_usd NUMERIC NOT NULL DEFAULT 0.012 CHECK (funding_controller_fallback_usd > 0),
+    -- Funding controller (2026-12-01) -- MUST stay in sync with the
+    -- migration that adds these columns for already-initialized databases
+    -- (persist/postgres/migrations.go, "Funding controller"). See
+    -- contracts.FundingControllerState for field meaning.
+    funding_controller_target_usd NUMERIC NOT NULL DEFAULT 0.0458 CHECK (funding_controller_target_usd > 0),
+    funding_controller_fallback_usd NUMERIC NOT NULL DEFAULT 0.48 CHECK (funding_controller_fallback_usd > 0),
     funding_controller_upper_bound INTEGER NOT NULL DEFAULT 11,
     funding_controller_lower_bound INTEGER NOT NULL DEFAULT 9 CHECK (funding_controller_upper_bound > funding_controller_lower_bound),
-    funding_controller_step_usd NUMERIC NOT NULL DEFAULT 0.0001145 CHECK (funding_controller_step_usd > 0),
+    funding_controller_step_usd NUMERIC NOT NULL DEFAULT 0.00458 CHECK (funding_controller_step_usd > 0),
     -- funding_controller_step_pct is the step as a fraction of the
     -- current target (0.01 = 1%); this is what the reducer actually uses
     -- now. step_usd above is legacy/unused by the step calculation, kept
@@ -350,13 +347,12 @@ CREATE TABLE global_settings (
     funding_controller_last_measurement_peak_refusals INTEGER,
     funding_controller_last_measurement_at TIMESTAMP WITH TIME ZONE,
     -- armed defaults to false: a migrated or fresh database keeps today's
-    -- per-host seed target (0.001145) until an operator sets this to true.
-    -- fundingcontrol will not write the target or the host-filter file while
-    -- it is false.
+    -- 0.0458 target until an operator sets this to true. fundingcontrol
+    -- will not write the target or the host-filter file while it is false.
     funding_controller_armed BOOLEAN NOT NULL DEFAULT false,
-    funding_controller_min_target_usd NUMERIC NOT NULL DEFAULT 0.0005725 CHECK (funding_controller_min_target_usd > 0),
-    funding_controller_max_target_usd NUMERIC NOT NULL DEFAULT 0.012 CHECK (funding_controller_max_target_usd >= funding_controller_min_target_usd),
-    funding_controller_max_step_usd NUMERIC NOT NULL DEFAULT 0.0001145 CHECK (funding_controller_max_step_usd > 0),
+    funding_controller_min_target_usd NUMERIC NOT NULL DEFAULT 0.0229 CHECK (funding_controller_min_target_usd > 0),
+    funding_controller_max_target_usd NUMERIC NOT NULL DEFAULT 0.48 CHECK (funding_controller_max_target_usd >= funding_controller_min_target_usd),
+    funding_controller_max_step_usd NUMERIC NOT NULL DEFAULT 0.00458 CHECK (funding_controller_max_step_usd > 0),
     funding_controller_cooldown_hours INTEGER NOT NULL DEFAULT 24 CHECK (funding_controller_cooldown_hours >= 0),
     funding_controller_last_applied_at TIMESTAMP WITH TIME ZONE,
     CONSTRAINT funding_controller_target_within_clamp_check CHECK (
@@ -826,7 +822,6 @@ INSERT INTO schema_migrations (version, name) VALUES (34, 'funding_controller_ra
 INSERT INTO schema_migrations (version, name) VALUES (35, 'ingress_rank');
 INSERT INTO schema_migrations (version, name) VALUES (36, 'slab_unrecoverable');
 INSERT INTO schema_migrations (version, name) VALUES (37, 'host_block_events');
-INSERT INTO schema_migrations (version, name) VALUES (38, 'funding_controller_per_host');
 
 -- One row per fundingcontrol invocation: the inputs, the decision, and
 -- whether global_settings was written. applied is false for a dry-run,

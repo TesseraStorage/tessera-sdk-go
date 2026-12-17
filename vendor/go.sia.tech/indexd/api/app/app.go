@@ -134,6 +134,12 @@ type (
 		extraHostnames []string
 		advertiseURL   string
 
+		// maxRequestValidity caps how far in the future a normal signed
+		// request's expiry may be; maxShareURLValidity does the same for
+		// share URLs (GET /objects/:key/shared).
+		maxRequestValidity  time.Duration
+		maxShareURLValidity time.Duration
+
 		mu           sync.Mutex
 		authRequests map[string]authReq // maps request ID to auth request
 	}
@@ -184,6 +190,29 @@ func WithRateLimiter(rl RateLimiter) Option {
 func WithExtraAdvertisedHosts(hosts []string) Option {
 	return func(a *app) {
 		a.extraHostnames = append(a.extraHostnames, hosts...)
+	}
+}
+
+// WithMaxRequestValidity caps how far in the future the expiry of a signed
+// app-API request may be (config: applicationAPI.maxRequestValidity). Zero or
+// less keeps DefaultMaxRequestValidity.
+func WithMaxRequestValidity(d time.Duration) Option {
+	return func(a *app) {
+		if d > 0 {
+			a.maxRequestValidity = d
+		}
+	}
+}
+
+// WithMaxShareURLValidity caps how far in the future the expiry of a share URL
+// (GET /objects/:key/shared) may be (config:
+// applicationAPI.maxShareURLValidity). Zero or less keeps
+// DefaultMaxShareURLValidity.
+func WithMaxShareURLValidity(d time.Duration) Option {
+	return func(a *app) {
+		if d > 0 {
+			a.maxShareURLValidity = d
+		}
 	}
 }
 
@@ -743,7 +772,7 @@ func (a *app) handleAuthRequest(jc jape.Context) {
 	// for future steps. Connect/register identity does NOT move (product law) -- this stays
 	// pinned to the primary advertiseURL host only, never the signature allowlist used by
 	// GET /hosts etc.
-	ephemeralKey, ok := ValidateURLSignature(jc.Request, jc.ResponseWriter, map[string]struct{}{a.hostname: {}})
+	ephemeralKey, ok := validateURLSignature(jc.Request, jc.ResponseWriter, map[string]struct{}{a.hostname: {}}, a.maxRequestValidity)
 	if !ok {
 		return
 	}
@@ -937,7 +966,7 @@ func (a *app) handleGETAuthConnectStatus(jc jape.Context) {
 	if !ok || time.Now().After(authReq.Expiration) {
 		jc.Error(fmt.Errorf("request invalid or expired"), http.StatusNotFound)
 		return
-	} else if signerKey, ok := ValidateURLSignature(jc.Request, jc.ResponseWriter, map[string]struct{}{a.hostname: {}}); !ok {
+	} else if signerKey, ok := validateURLSignature(jc.Request, jc.ResponseWriter, map[string]struct{}{a.hostname: {}}, a.maxRequestValidity); !ok {
 		return
 	} else if authReq.EphemeralKey != signerKey {
 		jc.Error(fmt.Errorf("invalid request signature"), http.StatusUnauthorized)
@@ -975,7 +1004,7 @@ func (a *app) handleAuthRegister(jc jape.Context) {
 	}
 
 	// check whether the request is signed with the ephemeral key
-	ephemeralKey, ok := ValidateURLSignature(jc.Request, jc.ResponseWriter, map[string]struct{}{a.hostname: {}})
+	ephemeralKey, ok := validateURLSignature(jc.Request, jc.ResponseWriter, map[string]struct{}{a.hostname: {}}, a.maxRequestValidity)
 	if !ok {
 		return
 	} else if authReq.EphemeralKey != ephemeralKey {
@@ -1078,6 +1107,9 @@ func NewAPI(advertiseURL string, hm Hosts, am Accounts, contracts Contracts, sla
 		hostname:     u.Host,
 		advertiseURL: advertiseURL,
 		authRequests: make(map[string]authReq),
+
+		maxRequestValidity:  DefaultMaxRequestValidity,
+		maxShareURLValidity: DefaultMaxShareURLValidity,
 	}
 	for _, opt := range opts {
 		opt(a)
@@ -1094,7 +1126,19 @@ func NewAPI(advertiseURL string, hm Hosts, am Accounts, contracts Contracts, sla
 
 	wrapSignedAuth := func(h authedHandler) jape.Handler {
 		return func(jc jape.Context) {
-			pk, ok := validateSignedURLAuth(jc, a.hostnames, am)
+			pk, ok := validateSignedURLAuth(jc, a.hostnames, am, a.maxRequestValidity)
+			if !ok {
+				return
+			}
+			h(jc, pk)
+		}
+	}
+
+	// share URLs are handed to other people and opened later, so their
+	// expiry may be further ahead than a normal request's
+	wrapShareURLAuth := func(h authedHandler) jape.Handler {
+		return func(jc jape.Context) {
+			pk, ok := validateSignedURLAuth(jc, a.hostnames, am, a.maxShareURLValidity)
 			if !ok {
 				return
 			}
@@ -1104,7 +1148,7 @@ func NewAPI(advertiseURL string, hm Hosts, am Accounts, contracts Contracts, sla
 
 	wrapSharedAuth := func(h sharedHandler) jape.Handler {
 		return func(jc jape.Context) {
-			key, ok := validateSharedURLAuth(jc, a.hostnames, sharing)
+			key, ok := validateSharedURLAuth(jc, a.hostnames, sharing, a.maxRequestValidity)
 			if !ok {
 				return
 			}
@@ -1154,7 +1198,7 @@ func NewAPI(advertiseURL string, hm Hosts, am Accounts, contracts Contracts, sla
 		"GET /objects":             wrapSignedAuth(a.handleGETObjects),
 		"GET /objects/:key":        wrapSignedAuth(a.handleGETObject),
 		"GET /objects/:key/hosts":  wrapSignedAuth(a.handleGETObjectHosts),
-		"GET /objects/:key/shared": wrapSignedAuth(a.handleGETObjectShared),
+		"GET /objects/:key/shared": wrapShareURLAuth(a.handleGETObjectShared),
 		"POST /objects":            wrapSignedAuth(a.handlePOSTObjects),
 		"DELETE /objects/:key":     wrapSignedAuth(a.handleDELETEObjects),
 

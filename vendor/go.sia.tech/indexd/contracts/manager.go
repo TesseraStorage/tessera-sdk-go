@@ -315,10 +315,11 @@ type (
 		log *zap.Logger
 		tg  *threadgroup.ThreadGroup
 
-		// lastGoodCustomerFundUSD is the last effective per-bag USD read
-		// successfully by customerHostFundTarget. A later read error uses
-		// it instead of zero or FallbackUSD. See that method.
-		lastGoodCustomerFundUSD atomic.Pointer[float64]
+		// lastGoodCustomerFundUSD is the last per-host USD target (and the
+		// ceiling that came with it) read successfully by
+		// customerHostFundTarget. A later read error uses it instead of zero
+		// or a fallback. See that method.
+		lastGoodCustomerFundUSD atomic.Pointer[customerFundUSDSnapshot]
 		// customerFundUSDCache reuses that USD for customerFundUSDCacheTTL
 		// so a formation pass does not read global_settings per contract.
 		customerFundUSDCache atomic.Pointer[customerFundUSDSnapshot]

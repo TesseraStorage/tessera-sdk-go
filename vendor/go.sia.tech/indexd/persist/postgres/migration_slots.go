@@ -54,6 +54,7 @@ var migrationSlots = []migrationSlot{
 	{35, "ingress_rank"},
 	{36, "slab_unrecoverable"},
 	{37, "host_block_events"},
+	{38, "funding_controller_per_host"},
 }
 
 func migrationSlotByName(name string) (migrationSlot, error) {

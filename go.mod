@@ -46,4 +46,4 @@ require (
 	golang.org/x/tools v0.54.0 // indirect
 )
 
-replace go.sia.tech/indexd => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261210132456-55a246653df6
+replace go.sia.tech/indexd => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261217034850-9a49d76dec3d

@@ -187,7 +187,7 @@ go.sia.tech/coreutils/testutil
 go.sia.tech/coreutils/testutil/certs
 go.sia.tech/coreutils/threadgroup
 go.sia.tech/coreutils/wallet
-# go.sia.tech/indexd v0.4.3-0.20260811102619-b064dc9575d1 => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261210132456-55a246653df6
+# go.sia.tech/indexd v0.4.3-0.20260811102619-b064dc9575d1 => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261217034850-9a49d76dec3d
 ## explicit; go 1.26.0
 go.sia.tech/indexd/accounts
 go.sia.tech/indexd/alerts
@@ -301,4 +301,4 @@ golang.org/x/tools/internal/versions
 # lukechampine.com/frand v1.5.1
 ## explicit; go 1.23.1
 lukechampine.com/frand
-# go.sia.tech/indexd => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261210132456-55a246653df6
+# go.sia.tech/indexd => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261217034850-9a49d76dec3d

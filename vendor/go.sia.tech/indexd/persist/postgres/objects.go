@@ -477,6 +477,21 @@ func accountID(ctx context.Context, tx *txn, account proto.Account) (int64, bool
 	return accountID, deleted, nil
 }
 
+// condemnedSectorMinFailedChecks is how many consecutive failed integrity
+// checks a sector needs before it stops being offered to clients.
+//
+// TESSERA FORK: the integrity checker already records every failed read of a
+// sector (sectors.consecutive_failed_checks, and a success resets it to 0), but
+// nothing consumed that record: a client kept being handed a shard that had
+// provably failed N times in a row and paid the read timeout for it on every
+// attempt. Three is deliberate -- a flaky link fails differently each time and
+// rarely repeats on the same sector, while a corrupt or missing sector fails
+// identically every time, so repetition is what separates the two. The record
+// is not a ban: one successful check resets the count, and the sector is
+// offered again on the next object read. A condemned sector keeps its place in
+// the slab -- only its host key is cleared, so shard positions never shift.
+const condemnedSectorMinFailedChecks = 3
+
 // loadObjectSlabs loads the object's slab slices in order and decorates them
 // with their sectors.
 func loadObjectSlabs(ctx context.Context, tx *txn, objectID int64, obj *slabs.SealedObject) error {
@@ -517,10 +532,19 @@ func decorateSectors(ctx context.Context, tx *txn, so *slabs.SealedObject, slabI
 	if len(so.Slabs) != len(slabIDs) {
 		return fmt.Errorf("mismatched slab count (developer error): have %d, want %d", len(so.Slabs), len(slabIDs))
 	}
+	// TESSERA FORK: consecutive_failed_checks travels with the sector so the
+	// slab can be filtered below. PinnedSector has no field for it, so it is
+	// carried alongside the sector it belongs to.
+	type decoratedSector struct {
+		sector       slabs.PinnedSector
+		failedChecks int16
+	}
+	decorated := make([][]decoratedSector, len(so.Slabs))
+
 	batch := &pgx.Batch{}
 	for i := range so.Slabs {
 		batch.Queue(`
-			SELECT s.sector_root, h.public_key
+			SELECT s.sector_root, h.public_key, s.consecutive_failed_checks
 			FROM slabs
 			JOIN slab_sectors ss ON ss.slab_id = slabs.id
 			JOIN sectors s ON s.id = ss.sector_id
@@ -533,7 +557,8 @@ func decorateSectors(ctx context.Context, tx *txn, so *slabs.SealedObject, slabI
 			for rows.Next() {
 				var sector slabs.PinnedSector
 				var hostKey sql.Null[sqlPublicKey]
-				err := rows.Scan((*sqlHash256)(&sector.Root), &hostKey)
+				var failedChecks int16
+				err := rows.Scan((*sqlHash256)(&sector.Root), &hostKey, &failedChecks)
 				if err != nil {
 					rows.Close()
 					return fmt.Errorf("failed to scan slab sector: %w", err)
@@ -541,13 +566,38 @@ func decorateSectors(ctx context.Context, tx *txn, so *slabs.SealedObject, slabI
 				if hostKey.Valid {
 					sector.HostKey = (types.PublicKey)(hostKey.V)
 				}
-				so.Slabs[i].Sectors = append(so.Slabs[i].Sectors, sector)
+				decorated[i] = append(decorated[i], decoratedSector{sector: sector, failedChecks: failedChecks})
 			}
 			return rows.Err()
 		})
 	}
 	if err := tx.Tx.SendBatch(ctx, batch).Close(); err != nil {
 		return fmt.Errorf("failed to query slab sectors: %w", err)
+	}
+
+	for i := range so.Slabs {
+		sectors := decorated[i]
+		// Count what the client can actually reach.
+		usable := 0
+		for _, d := range sectors {
+			if d.failedChecks < condemnedSectorMinFailedChecks {
+				usable++
+			}
+		}
+		// A condemned sector keeps its place in the slab and only loses its
+		// host key -- the same shape a lost sector already has, so the client
+		// sees the shard position, finds no address for it, and reads one
+		// sector fewer instead of shifting every later shard into the wrong
+		// position. If clearing would drop the slab below its own min shards,
+		// leave every host key intact and serve as before: a bad sector is
+		// worse than a short slab, but a short slab is worse than a slow one.
+		clearHost := usable >= int(so.Slabs[i].MinShards)
+		for _, d := range sectors {
+			if clearHost && d.failedChecks >= condemnedSectorMinFailedChecks {
+				d.sector.HostKey = types.PublicKey{}
+			}
+			so.Slabs[i].Sectors = append(so.Slabs[i].Sectors, d.sector)
+		}
 	}
 	return nil
 }

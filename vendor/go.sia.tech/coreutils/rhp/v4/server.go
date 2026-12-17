@@ -19,7 +19,7 @@ import (
 	"lukechampine.com/frand"
 )
 
-var protocolVersion = ProtocolVersion510
+var protocolVersion = ProtocolVersion520
 
 type (
 	// A TransportMux is a generic multiplexer for incoming streams.
@@ -888,10 +888,9 @@ func (s *Server) handleRPCRefreshContract(stream net.Conn, partial bool) error {
 		return errorDecodingError("failed to read request: %v", err)
 	}
 
+	// refreshing doesn't extend the contract's duration, so allow it even when
+	// the host isn't accepting new contracts
 	settings := s.settings.RHP4Settings()
-	if !settings.AcceptingContracts {
-		return rhp4.ErrNotAcceptingContracts
-	}
 
 	// validate prices
 	prices := req.Prices
@@ -1109,7 +1108,10 @@ func (s *Server) handleRPCRenewContract(stream net.Conn) error {
 	}
 
 	cs := s.chain.TipState()
-	renewal, usage := rhp4.RenewContract(existing, prices, settings.WalletAddress, req.Renewal)
+	renewal, usage, err := rhp4.RenewContract(existing, prices, settings.WalletAddress, req.Renewal)
+	if err != nil {
+		return err
+	}
 	renterCost, hostCost := rhp4.RenewalCost(cs, renewal, req.MinerFee)
 	renewalTxn := types.V2Transaction{
 		MinerFee: req.MinerFee,

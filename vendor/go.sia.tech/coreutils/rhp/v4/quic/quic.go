@@ -80,6 +80,7 @@ func WithTLSConfig(fn func(*tls.Config)) ClientOption {
 
 func (s *stream) Close() error {
 	s.CancelRead(0)
+	s.ReleaseStreamCredit()
 	return s.Stream.Close()
 }
 
@@ -231,6 +232,8 @@ func Listen(conn net.PacketConn, certs CertManager) (*quic.Listener, error) {
 		MaxIdleTimeout:                   30 * time.Minute,
 		MaxIncomingStreams:               maxIncomingStreams,
 		EnableStreamResetPartialDelivery: true,
+		RequireStreamCreditRelease:       true, // required by webtransport
+		InitialPacketSize:                1200, // required by Apple Private Relay
 	})
 }
 
@@ -304,6 +307,7 @@ func Serve(l *quic.Listener, s *rhp4.Server, opts ...ServeOption) {
 		}
 		defer sess.CloseWithError(0, "server closed webtransport session")
 
+		log := log.With(zap.String("peerAddress", sess.RemoteAddr().String()))
 		err = s.Serve(&webTransport{
 			sess:             sess,
 			streamMiddleware: o.streamMiddleware,

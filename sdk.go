@@ -571,6 +571,11 @@ func (s *SDK) uploadObject(ctx context.Context, obj *Object, r io.Reader, opts .
 // once, into a host client used only for this download and closed when the
 // returned reader is closed. Downloads do not call GET /hosts and do not use
 // the host list Upload fills.
+//
+// The map response carries an advisory freshness deadline (Cache-Control/
+// Expires): a download is handed its host map, and the hosts on a fresh map
+// are topped up in advance of the reads it is expected to make. Reading with
+// a map after the deadline still works.
 func (s *SDK) Download(obj Object, opts ...DownloadOption) (io.ReadCloser, error) {
 	fn := s.hooks.OnDownloadComplete
 	if fn == nil {

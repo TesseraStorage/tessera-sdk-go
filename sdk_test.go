@@ -323,6 +323,73 @@ func TestDownload(t *testing.T) {
 	})
 }
 
+// TestDownloadSharedObjectColdCache covers a process that has never uploaded:
+// the SDK host cache is empty, so a shared-object read has to fill it from
+// GET /hosts before downloadReader can pick shard hosts.
+func TestDownloadSharedObjectColdCache(t *testing.T) {
+	appKey := types.GeneratePrivateKey()
+	hostStore := newMockHostStore(30)
+	appMock := newMockAppClient(hostStore)
+	hostMock := newMockHostClient(hostStore)
+
+	b := newMockBuilder(appMock, hostMock, hostStore)
+	sdk, err := b.SDK(appKey, WithLogger(zaptest.NewLogger(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdk.Close()
+
+	data := frand.Bytes(4096)
+	obj := NewEmptyObject()
+	if err := sdk.Upload(t.Context(), &obj, bytes.NewReader(data), WithRedundancy(4, 11)); err != nil {
+		t.Fatalf("failed to upload: %v", err)
+	} else if err := sdk.PinObject(t.Context(), obj); err != nil {
+		t.Fatalf("failed to pin object: %v", err)
+	}
+	sharedURL, err := sdk.CreateSharedObjectURL(t.Context(), obj.ID(), time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("failed to create shared object URL: %v", err)
+	}
+
+	// The shared object is readable while the host cache is hot.
+	if got, err := readAll(sdk.DownloadSharedObject(t.Context(), sharedURL)); err != nil {
+		t.Fatalf("warm shared download failed: %v", err)
+	} else if !bytes.Equal(got, data) {
+		t.Fatal("warm shared download: data mismatch")
+	}
+
+	// Simulate a process that only ever downloads: the host cache is empty,
+	// while GET /hosts still serves the account's host list.
+	all, err := hostStore.UsableHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appMock.SetHosts(all)
+	hostStore.updateHosts(nil)
+	hostMock.ResetPricesCalls()
+
+	callsBefore := appMock.hostsCalls.Load()
+	got, err := readAll(sdk.DownloadSharedObject(t.Context(), sharedURL))
+	if err != nil {
+		t.Fatalf("cold shared download failed: %v", err)
+	} else if !bytes.Equal(got, data) {
+		t.Fatal("cold shared download: data mismatch")
+	} else if appMock.hostsCalls.Load() <= callsBefore {
+		t.Fatal("cold shared download did not refresh the host cache")
+	}
+
+	// Once the cache covers the slabs, a later download does not ask for the
+	// host list again.
+	callsBefore = appMock.hostsCalls.Load()
+	if got, err := readAll(sdk.DownloadSharedObject(t.Context(), sharedURL)); err != nil {
+		t.Fatalf("second shared download failed: %v", err)
+	} else if !bytes.Equal(got, data) {
+		t.Fatal("second shared download: data mismatch")
+	} else if appMock.hostsCalls.Load() != callsBefore {
+		t.Fatal("warm shared download refreshed hosts unnecessarily")
+	}
+}
+
 func TestProgressCallbacks(t *testing.T) {
 	s, _ := newTestSDK(t, 30, zaptest.NewLogger(t))
 	defer s.Close()

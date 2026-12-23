@@ -628,7 +628,9 @@ func (s *SDK) downloadObject(obj Object, opts ...DownloadOption) (io.ReadCloser,
 // A shared object belongs to another account, so GET /objects/:key/hosts
 // (which returns only the caller's objects) is not used. This download reads
 // the SDK host cache that Upload and UploadPacked fill. A process that never
-// uploads starts that cache empty.
+// uploads starts that cache empty, so before downloading this path refreshes
+// the cache from GET /hosts whenever the cached hosts cannot serve every slab
+// (see [SDK.hostsCovered]), the same refresh Upload uses.
 func (s *SDK) DownloadSharedObject(ctx context.Context, sharedURL string, opts ...DownloadOption) (io.ReadCloser, error) {
 	obj, encryptionKey, err := s.app.SharedObject(ctx, sharedURL)
 	if err != nil {
@@ -651,7 +653,37 @@ func (s *SDK) DownloadSharedObject(ctx context.Context, sharedURL string, opts .
 		return nil, err
 	}
 
+	if !s.hostsCovered(obj.Slabs) {
+		if err := s.refreshHosts(ctx, false); err != nil {
+			return nil, fmt.Errorf("failed to refresh hosts for shared object: %w", err)
+		}
+	}
+
 	return s.downloadReader(s.hosts, (*[32]byte)(encryptionKey), obj.Slabs, do)
+}
+
+// hostsCovered reports whether the SDK host cache can serve every slab in ss:
+// each slab needs at least its MinShards hosts cached, which is what
+// [SDK.downloadSlab] checks after prioritizing. Duplicate hosts count once,
+// matching downloadSlab's behaviour.
+func (s *SDK) hostsCovered(ss []slabs.SlabSlice) bool {
+	for _, slab := range ss {
+		usable := 0
+		seen := make(map[types.PublicKey]struct{}, len(slab.Sectors))
+		for _, sector := range slab.Sectors {
+			if _, dup := seen[sector.HostKey]; dup {
+				continue
+			}
+			seen[sector.HostKey] = struct{}{}
+			if ok, _ := s.hostsCache.Usable(sector.HostKey); ok {
+				usable++
+			}
+		}
+		if uint(usable) < slab.MinShards {
+			return false
+		}
+	}
+	return true
 }
 
 // downloadReader starts recovering chunks immediately and streams them to the
